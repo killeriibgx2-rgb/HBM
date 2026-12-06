@@ -126,10 +126,10 @@ jobs:
           crash_reports=("$RUNDIR/crash-reports/crash"*.txt)
           if [ "${#crash_reports[@]}" -gt 0 ]; then
             latest_crash_report=("${crash_reports[-1]}")
-            {
-              printf 'Latest crash report detected %s:\n' "${latest_crash_report##*/}"
-              cat "$latest_crash_report"
-            } >&2
+            echo "::error title=server::crash report ${latest_crash_report##*/}"
+            grep -E "Exception|Error|Caused by|at ru\.nick|at com\.hbm|Description" "$latest_crash_report" | head -8 | while IFS= read -r line; do
+              echo "::error title=crash::${line:0:300}"
+            done
             exit 1
           fi
 
