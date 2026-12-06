@@ -1,4 +1,6 @@
 {
   "item.ntmphysicsplus.thermal_scanner.name": "Тепловизор",
+  "block.ntmphysicsplus.heat_source.name": "Излучатель тепла",
+  "gui.ntmphysicsplus.heat_source": "Излучатель тепла",
   "itemGroup.ntmphysicsplus": "NTM Physics+"
 }

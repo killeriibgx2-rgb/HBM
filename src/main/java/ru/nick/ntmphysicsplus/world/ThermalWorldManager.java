@@ -6,20 +6,25 @@ import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Blocks;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import net.minecraftforge.fml.common.FMLCommonHandler;
 import net.minecraftforge.fml.common.network.simpleimpl.SimpleNetworkWrapper;
+import ru.nick.ntmphysicsplus.block.ModBlocks;
 import ru.nick.ntmphysicsplus.item.ItemThermalScanner;
 import ru.nick.ntmphysicsplus.net.PacketThermalSync;
 import ru.nick.ntmphysicsplus.net.PhysicsPlusNetwork;
 import ru.nick.ntmphysicsplus.thermal.MaterialRegistry;
 import ru.nick.ntmphysicsplus.thermal.ThermalGrid;
 import ru.nick.ntmphysicsplus.thermal.ThermalSolver;
+import ru.nick.ntmphysicsplus.tile.TileHeatSource;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -41,6 +46,7 @@ public final class ThermalWorldManager {
     private static final double STEP_DT = STEP_TICKS / 20.0;
 
     private static final Map<UUID, Session> SESSIONS = new HashMap<>();
+    private static final Set<UUID> ONLINE = new HashSet<>();
     private static int tickCounter;
     private static int batchCounter;
 
@@ -72,22 +78,17 @@ public final class ThermalWorldManager {
                 if (!(player instanceof EntityPlayerMP)) {
                     continue;
                 }
-                if (!isScanning(player)) {
-                    dropSession(player);
-                    continue;
-                }
+                ONLINE.add(player.getUniqueID());
                 stepPlayer(world, (EntityPlayerMP) player);
             }
         }
+        SESSIONS.keySet().retainAll(ONLINE);
+        ONLINE.clear();
     }
 
     private static boolean isScanning(EntityPlayer player) {
         return ItemThermalScanner.isActive(player.getHeldItemMainhand())
                 || ItemThermalScanner.isActive(player.getHeldItemOffhand());
-    }
-
-    private static void dropSession(EntityPlayer player) {
-        SESSIONS.remove(player.getUniqueID());
     }
 
     private static void stepPlayer(World world, EntityPlayerMP player) {
@@ -110,6 +111,7 @@ public final class ThermalWorldManager {
         }
         applySourceClamps(s, world, pos);
         s.solver.step(s.grid, STEP_DT);
+        applySourceClamps(s, world, pos);
         sync(player, s);
     }
 
@@ -168,6 +170,21 @@ public final class ThermalWorldManager {
                         continue;
                     }
                     Block block = world.getBlockState(pos).getBlock();
+                    if (block == ModBlocks.HEAT_SOURCE) {
+                        // thermostat source/sink: cells pinned to the configured temperature
+                        TileEntity te = world.getTileEntity(pos);
+                        if (te instanceof TileHeatSource) {
+                            double target = ((TileHeatSource) te).getTemperature();
+                            for (int dx = 0; dx < 2; dx++) {
+                                for (int dy = 0; dy < 2; dy++) {
+                                    for (int dz = 0; dz < 2; dz++) {
+                                        s.grid.setTemperature(bx * 2 + dx, by * 2 + dy, bz * 2 + dz, target);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     double clampT = Double.NaN;
                     if (block == Blocks.FIRE) {
                         clampT = 350.0;
@@ -192,6 +209,14 @@ public final class ThermalWorldManager {
     }
 
     private static void sync(EntityPlayerMP player, Session s) {
+        BlockPos pp = player.getPosition();
+        if (!isScanning(player)) {
+            // compact sync: just the block the player stands in (HUD readout)
+            double t = blockTemperature(s, pp.getX(), pp.getY(), pp.getZ());
+            PhysicsPlusNetwork.CHANNEL.sendTo(new PacketThermalSync(batchCounter++,
+                    new long[] { pp.toLong() }, new float[] { (float) t }), player);
+            return;
+        }
         int r = ZONE_RADIUS;
         int count = (2 * r + 1) * (2 * r + 1) * (2 * r + 1);
         long[] packed = new long[count];

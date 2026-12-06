@@ -1,4 +1,6 @@
 {
   "item.ntmphysicsplus.thermal_scanner.name": "Thermal Scanner",
+  "block.ntmphysicsplus.heat_source.name": "Heat Emitter",
+  "gui.ntmphysicsplus.heat_source": "Heat Emitter",
   "itemGroup.ntmphysicsplus": "NTM Physics+"
 }

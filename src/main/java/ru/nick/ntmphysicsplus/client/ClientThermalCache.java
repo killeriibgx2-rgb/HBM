@@ -31,4 +31,9 @@ public final class ClientThermalCache {
     public static Map<Long, Float> entries() {
         return DATA;
     }
+
+    /** Temperature of one block, or null when it is not synced yet. */
+    public static Float temperatureAt(long packedPos) {
+        return DATA.get(packedPos);
+    }
 }
