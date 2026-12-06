@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "ru.nick.ntmphysicsplus.mixin.mod",
+  "refmap": "mixins.ntmphysicsplus.refmap.json",
+  "compatibilityLevel": "JAVA_8",
+  "target": "@env(MOD)",
+  "client": [],
+  "mixins": [],
+  "server": [],
+  "setSourceFile": true,
+  "minVersion": "0.8.7"
+}

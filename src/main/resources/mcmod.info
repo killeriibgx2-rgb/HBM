@@ -1,0 +1,21 @@
+[
+  {
+    "modid": "ntmphysicsplus",
+    "name": "NTM Physics+",
+    "description": "Thermophysics engine with spatial temperature gradients, thermal inertia and a thermal scanner. Hard dependency on NTM: CE.",
+    "version": "${version}",
+    "mcversion": "${mcversion}",
+    "url": "",
+    "updateUrl": "",
+    "authorList": [
+      "nick"
+    ],
+    "credits": "HBMMods / Warfactory — NTM: CE",
+    "logoFile": "",
+    "screenshots": [],
+    "dependencies": [
+      "mod_MinecraftForge",
+      "hbm"
+    ]
+  }
+]
