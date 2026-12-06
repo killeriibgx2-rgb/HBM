@@ -15,6 +15,7 @@ tasks.named('test').configure {
         t.doFirst {
             def ntmDep = project.dependencies.create('com.hbm:ntm-ce:2.6.1.0:dev')
             def ntmConf = project.configurations.detachedConfiguration(ntmDep)
+            ntmConf.transitive = false
             def modsDir = new File(t.workingDir, 'mods')
             project.copy {
                 from ntmConf
