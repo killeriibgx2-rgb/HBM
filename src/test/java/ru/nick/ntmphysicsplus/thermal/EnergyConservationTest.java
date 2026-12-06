@@ -26,6 +26,7 @@ class EnergyConservationTest {
         ThermalSolver solver = new ThermalSolver();
         grid.setSource(3, 3, 3, 2500.0);
         grid.setSource(4, 3, 3, 2500.0);
+        grid.rebuildConductances();
 
         double dt = 2.0;
         double e0 = grid.energyTotal();
@@ -61,6 +62,7 @@ class EnergyConservationTest {
         }
         ThermalSolver solver = new ThermalSolver();
         grid.setSource(3, 4, 3, 3000.0);
+        grid.rebuildConductances();
 
         double dt = 2.0;
         for (int i = 0; i < 25; i++) {

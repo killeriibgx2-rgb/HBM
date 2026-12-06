@@ -26,6 +26,7 @@ class SolverStabilityTest {
         }
         ThermalSolver solver = new ThermalSolver();
         grid.setSource(3, 3, 3, 50000.0);
+        grid.rebuildConductances(); // skins must exist before the baseline snapshot
 
         double dt = 5.0;
         int steps = 40;
