@@ -19,6 +19,9 @@ public final class MaterialsMapper {
                 ? block.getRegistryName().getPath().toLowerCase(Locale.ROOT)
                 : "";
 
+        if (name.equals("heat_source")) {
+            return MaterialRegistry.STEEL;
+        }
         if (name.contains("concrete")) {
             return name.contains("armo") ? MaterialRegistry.ARMO_CONCRETE : MaterialRegistry.CONCRETE;
         }
