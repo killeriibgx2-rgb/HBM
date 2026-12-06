@@ -1,9 +1,12 @@
-// The buildscript runs tests on a Java 8 launcher; compile the test sources
-// with the Java 8 toolchain so their bytecode matches (v52).
+// With modern Java syntax the compiled classes stay JVM 25 bytecode (the
+// jvmdowngrader plugin only rewrites the packaged jar), so the test worker
+// must run on a matching JVM instead of the buildscript's Java 8 launcher.
+// The pure thermal engine is separately verified on a real Java 8 javac
+// by the engine-tests CI job.
 def javaToolchains = extensions.getByType(JavaToolchainService)
 
-tasks.named('compileTestJava', JavaCompile) {
-    javaLauncher = javaToolchains.launcherFor {
-        languageVersion = JavaLanguageVersion.of(8)
-    }.get()
+tasks.named('test').configure {
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    }.get())
 }
