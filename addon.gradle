@@ -1,6 +1,5 @@
-// With modern Java syntax the compiled classes stay JVM 25 bytecode (the
-// jvmdowngrader plugin only rewrites the packaged jar), so the test worker
-// must run on a matching JVM instead of the buildscript's Java 8 launcher.
+// Dev runs: FML's classpath scan skips non-coremod dependency jars, so NTM
+// must be placed into the run directory's mods folder to be discovered.
 // The pure thermal engine is separately verified on a real Java 8 javac
 // by the engine-tests CI job.
 def javaToolchains = extensions.getByType(JavaToolchainService)
@@ -9,4 +8,15 @@ tasks.named('test').configure {
     javaLauncher.set(javaToolchains.launcherFor {
         languageVersion.set(JavaLanguageVersion.of(25))
     }.get())
+}
+
+['runClient', 'runServer'].each { runName ->
+    tasks.named(runName).configure { t ->
+        t.doFirst {
+            project.copy {
+                from project.configurations.runtimeClasspath.filter { it.name.startsWith('ntm-ce') }
+                into new File(t.workingDir, 'mods')
+            }
+        }
+    }
 }

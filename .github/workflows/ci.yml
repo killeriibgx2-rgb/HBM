@@ -130,7 +130,7 @@ jobs:
             grep -E "Exception|Error|Caused by|Description" "$latest_crash_report" | head -5 | while IFS= read -r line; do
               echo "::error title=crash::${line:0:300}"
             done
-            grep -E "^[A-Za-z].*\|" "$latest_crash_report" | head -8 | while IFS= read -r line; do
+            grep -E "^\s*[A-Za-z].*\|" "$latest_crash_report" | head -8 | while IFS= read -r line; do
               echo "::error title=mods::${line:0:300}"
             done
             exit 1
