@@ -16,7 +16,7 @@ public final class MaterialsMapper {
     public static int idFor(Block block) {
         Material m = block.getDefaultState().getMaterial();
         String name = block.getRegistryName() != null
-                ? block.getRegistryName().getResourcePath().toLowerCase(Locale.ROOT)
+                ? block.getRegistryName().getPath().toLowerCase(Locale.ROOT)
                 : "";
 
         if (name.contains("concrete")) {
