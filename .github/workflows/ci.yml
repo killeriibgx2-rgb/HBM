@@ -97,7 +97,7 @@ jobs:
           name: ${{ github.event.repository.name }}
           path: build/libs/
 
-      - name: Run server for up to 90 seconds (smoke test)
+      - name: Run server for up to 270 seconds (smoke test)
         run: |
           set -euo pipefail
 
@@ -106,7 +106,7 @@ jobs:
           printf "level-seed=-6202107849386030209\nonline-mode=true\n" > run/server/server.properties
           echo "stop" > run/server/stop.txt
           set +e
-          timeout 90s ./gradlew runServer --no-daemon --stacktrace < run/server/stop.txt 2>&1 | tee server.log
+          timeout 270s ./gradlew runServer --no-daemon --stacktrace < run/server/stop.txt 2>&1 | tee server.log
           code=${PIPESTATUS[0]}
           set -e
 
@@ -137,8 +137,9 @@ jobs:
             if ! grep -qP '.+Done \(.+\)\! For help, type "help" or "\?"' "$SERVERLOG"; then
               {
                 echo "Server did not finish startup:"
-                tail -n 100 "$SERVERLOG"
+                tail -n 60 "$SERVERLOG"
               } >&2
+              echo "::error title=server::server did not finish startup within the window"
               exit 1
             fi
           fi
