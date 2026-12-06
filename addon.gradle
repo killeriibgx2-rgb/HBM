@@ -13,10 +13,16 @@ tasks.named('test').configure {
 ['runClient', 'runServer'].each { runName ->
     tasks.named(runName).configure { t ->
         t.doFirst {
+            def ntmDep = project.dependencies.create('com.hbm:ntm-ce:2.6.1.0:dev')
+            def ntmConf = project.configurations.detachedConfiguration(ntmDep)
+            def modsDir = new File(t.workingDir, 'mods')
             project.copy {
-                from project.configurations.runtimeClasspath.filter { it.name.startsWith('ntm-ce') }
-                into new File(t.workingDir, 'mods')
+                from ntmConf
+                into modsDir
             }
+            def diag = new File(t.workingDir, 'classpath-diag.txt')
+            diag.text = 'copied: ' + modsDir.listFiles()?.collect { it.name }?.join(',') + '\n' +
+                    'classpath: ' + project.configurations.runtimeClasspath.files*.name.join(',') + '\n'
         }
     }
 }

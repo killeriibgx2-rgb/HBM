@@ -129,9 +129,11 @@ jobs:
             echo "::error title=server::crash report ${latest_crash_report##*/}"
             modsdir="$RUNDIR/mods"
             echo "::error title=diag::mods dir: $(ls -la "$modsdir" 2>&1 | tail -n +2 | tr '\n' ';' | cut -c1-250)"
-            for j in "$modsdir"/*.jar; do
-              echo "::error title=diag::jar $(basename "$j"): $(unzip -l "$j" 2>/dev/null | grep -cE 'mcmod\.info') mcmod.info, $(unzip -l "$j" 2>/dev/null | grep -cE 'main/Hbm|Hbm\.class') Hbm classes"
-            done
+            if [ -f "$RUNDIR/classpath-diag.txt" ]; then
+              head -c 500 "$RUNDIR/classpath-diag.txt" | tr '\n' '|' | fold -w 250 | head -3 | while IFS= read -r line; do
+                echo "::error title=diag::${line:0:250}"
+              done
+            fi
             grep -E "^\s*[A-Za-z].*\|" "$latest_crash_report" | head -6 | while IFS= read -r line; do
               echo "::error title=mods::${line:0:250}"
             done
