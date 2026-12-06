@@ -1,0 +1,29 @@
+// Dev runs: FML's classpath scan skips non-coremod dependency jars, so NTM
+// must be placed into the run directory's mods folder to be discovered.
+// The pure thermal engine is separately verified on a real Java 8 javac
+// by the engine-tests CI job.
+def javaToolchains = extensions.getByType(JavaToolchainService)
+
+tasks.named('test').configure {
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    }.get())
+}
+
+['runClient', 'runServer'].each { runName ->
+    tasks.named(runName).configure { t ->
+        t.doFirst {
+            def ntmDep = project.dependencies.create('com.hbm:ntm-ce:2.6.1.0:dev')
+            def ntmConf = project.configurations.detachedConfiguration(ntmDep)
+            ntmConf.transitive = false
+            def modsDir = new File(t.workingDir, 'mods')
+            project.copy {
+                from ntmConf
+                into modsDir
+            }
+            def diag = new File(t.workingDir, 'classpath-diag.txt')
+            diag.text = 'copied: ' + modsDir.listFiles()?.collect { it.name }?.join(',') + '\n' +
+                    'classpath: ' + project.configurations.runtimeClasspath.files*.name.join(',') + '\n'
+        }
+    }
+}
