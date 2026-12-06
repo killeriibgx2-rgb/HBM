@@ -116,6 +116,7 @@ public final class ThermalWorldManager {
     }
 
     private static void buildZone(Session s, World world, BlockPos center) {
+        ThermalGrid old = s.grid;
         s.grid = new ThermalGrid(new MaterialRegistry());
         s.grid.setEnvTemperature(15.0);
         s.grid.sleepAfterQuietSteps = 0;
@@ -157,6 +158,19 @@ public final class ThermalWorldManager {
             }
         }
         s.grid.rebuildConductances();
+        if (old != null) {
+            // keep accumulated heat across zone rebuilds
+            final ThermalGrid target = s.grid;
+            old.forEachCell(new ThermalGrid.CellConsumer() {
+                @Override
+                public void accept(int cx, int cy, int cz, double temperature) {
+                    target.setTemperature(cx, cy, cz, temperature);
+                    if (old.hasSkin(cx, cy, cz) && target.hasSkin(cx, cy, cz)) {
+                        target.setSkinTemperature(cx, cy, cz, old.getSkinTemperature(cx, cy, cz));
+                    }
+                }
+            });
+        }
     }
 
     /** Fire/lava behave as hot Dirichlet sources so the scanner shows a hot spot. */
@@ -178,7 +192,11 @@ public final class ThermalWorldManager {
                             for (int dx = 0; dx < 2; dx++) {
                                 for (int dy = 0; dy < 2; dy++) {
                                     for (int dz = 0; dz < 2; dz++) {
-                                        s.grid.setTemperature(bx * 2 + dx, by * 2 + dy, bz * 2 + dz, target);
+                                        int cx = bx * 2 + dx, cy = by * 2 + dy, cz = bz * 2 + dz;
+                                        s.grid.setTemperature(cx, cy, cz, target);
+                                        if (s.grid.hasSkin(cx, cy, cz)) {
+                                            s.grid.setSkinTemperature(cx, cy, cz, target);
+                                        }
                                     }
                                 }
                             }
@@ -198,6 +216,10 @@ public final class ThermalWorldManager {
                                     int cx = bx * 2 + dx, cy = by * 2 + dy, cz = bz * 2 + dz;
                                     if (s.grid.getTemperature(cx, cy, cz) < clampT) {
                                         s.grid.setTemperature(cx, cy, cz, clampT);
+                                    }
+                                    if (s.grid.hasSkin(cx, cy, cz)
+                                            && s.grid.getSkinTemperature(cx, cy, cz) < clampT) {
+                                        s.grid.setSkinTemperature(cx, cy, cz, clampT);
                                     }
                                 }
                             }
