@@ -1,0 +1,9 @@
+// The buildscript runs tests on a Java 8 launcher; compile the test sources
+// with the Java 8 toolchain so their bytecode matches (v52).
+def javaToolchains = extensions.getByType(JavaToolchainService)
+
+tasks.named('compileTestJava', JavaCompile) {
+    javaLauncher = javaToolchains.launcherFor {
+        languageVersion = JavaLanguageVersion.of(8)
+    }.get()
+}
