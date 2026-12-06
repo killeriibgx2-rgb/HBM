@@ -34,7 +34,19 @@ jobs:
           javac -encoding UTF-8 -cp out:junit-console.jar -d out $(find src/test/java -name '*.java')
 
       - name: Run tests
-        run: java -jar junit-console.jar --class-path out --scan-class-path --details=tree
+        run: |
+          set +e
+          java -jar junit-console.jar --class-path out --scan-class-path --details=tree > test-output.txt 2>&1
+          code=$?
+          set -e
+          cat test-output.txt
+          if [ "$code" -ne 0 ]; then
+            echo "::error title=engine-tests::failing tests below"
+            grep -E "✘|→|Error|expected" test-output.txt | head -40 | while IFS= read -r line; do
+              echo "::error title=engine-test-detail::${line:0:300}"
+            done
+          fi
+          exit "$code"
 
   build-mod:
     name: Build mod jar

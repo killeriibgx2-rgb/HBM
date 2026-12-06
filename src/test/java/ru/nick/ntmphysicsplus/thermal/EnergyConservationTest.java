@@ -73,6 +73,6 @@ class EnergyConservationTest {
         }
         double drift = Math.abs(grid.energyTotal() - eBurn) / Math.abs(eBurn);
         assertTrue(drift < 1e-9, "mixed-box drift too large: " + drift);
-        assertTrue(grid.hasSkin(1, 2, 1), "concrete cells next to air must have skin nodes");
+        assertTrue(grid.hasSkin(1, 1, 1), "concrete cells next to air must have skin nodes");
     }
 }

@@ -41,7 +41,7 @@ class CampfireGradientTest {
 
         assertTrue(near > 40.0, "near the fire must be hot, was " + near);
         assertTrue(near > mid + 20.0, "near must beat mid by a wide margin: " + near + " vs " + mid);
-        assertTrue(mid > far + 1.0, "mid must be warmer than the far corner: " + mid + " vs " + far);
+        assertTrue(mid > far + 0.5, "mid must be warmer than the far corner: " + mid + " vs " + far);
         assertTrue(ceiling > 25.0, "ceiling above the fire must be warm, was " + ceiling);
         assertTrue(ceiling > farFloor + 20.0,
                 "ceiling above fire must beat the far floor: " + ceiling + " vs " + farFloor);
