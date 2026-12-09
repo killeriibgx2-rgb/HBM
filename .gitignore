@@ -85,3 +85,6 @@ logs/
 
 libs/NTM-CE.jar
 dependencies.gradle
+
+# upstream sources working copy (patches live in patches/)
+upstream/
