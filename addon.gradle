@@ -4,6 +4,15 @@
 // by the engine-tests CI job.
 def javaToolchains = extensions.getByType(JavaToolchainService)
 
+// Compile-time visibility of NTM: CE (unobfuscated dev jar). At runtime HBM is
+// loaded from the mods folder (copied below), so it stays off the runtime
+// classpath to avoid duplicate mod discovery.
+dependencies {
+    compileOnly('com.hbm:ntm-ce:2.6.1.0:dev') {
+        transitive = false
+    }
+}
+
 tasks.named('test').configure {
     javaLauncher.set(javaToolchains.launcherFor {
         languageVersion.set(JavaLanguageVersion.of(25))
