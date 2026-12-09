@@ -30,7 +30,7 @@ jobs:
       - name: Compile thermal engine and tests
         run: |
           mkdir -p out
-          javac -encoding UTF-8 -d out $(find src/main/java/ru/nick/ntmphysicsplus/thermal -name '*.java')
+          javac -encoding UTF-8 -d out $(find src/main/java/ru/nick/ntmphysicsplus/thermal src/main/java/ru/nick/ntmphysicsplus/radiation/core -name '*.java')
           javac -encoding UTF-8 -cp out:junit-console.jar -d out $(find src/test/java -name '*.java')
 
       - name: Run tests
