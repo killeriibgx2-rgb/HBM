@@ -16,6 +16,5 @@ public final class PhysicsPlusNetwork {
     public static void init() {
         CHANNEL.registerMessage(PacketThermalSync.Handler.class, PacketThermalSync.class, 0, Side.CLIENT);
         CHANNEL.registerMessage(PacketHeatSourceConfig.Handler.class, PacketHeatSourceConfig.class, 1, Side.SERVER);
-        CHANNEL.registerMessage(PacketRadiationSync.Handler.class, PacketRadiationSync.class, 2, Side.CLIENT);
     }
 }

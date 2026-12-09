@@ -39,7 +39,8 @@ import java.util.UUID;
  */
 public final class ThermalWorldManager {
 
-    private static final int ZONE_RADIUS = 6;          // blocks around the player
+    private static final int ZONE_RADIUS = 6;          // blocks around the player (scanner)
+    private static final int MICRO_RADIUS = 1;         // HUD-only micro zone (no scanner)
     private static final int STEP_TICKS = 10;          // 0.5 s real = 0.5 s model time
     private static final int REBUILD_TICKS = 100;      // material refresh period
     private static final double REBUILD_DISTANCE = 2.0; // blocks
@@ -59,9 +60,14 @@ public final class ThermalWorldManager {
         final ThermalSolver solver = new ThermalSolver();
         int centerX, centerY, centerZ;
         int age;
+        boolean fullZone;
 
         Session(UUID playerId) {
             this.playerId = playerId;
+        }
+
+        int radius() {
+            return fullZone ? ZONE_RADIUS : MICRO_RADIUS;
         }
     }
 
@@ -93,13 +99,21 @@ public final class ThermalWorldManager {
 
     private static void stepPlayer(World world, EntityPlayerMP player) {
         Session s = SESSIONS.get(player.getUniqueID());
+        boolean scanning = isScanning(player);
         if (s == null) {
             s = new Session(player.getUniqueID());
+            s.fullZone = scanning;
             SESSIONS.put(s.playerId, s);
             buildZone(s, world, player.getPosition());
             return;
         }
         s.age++;
+        if (s.fullZone != scanning) {
+            // scanner raised or lowered: switch zone size
+            s.fullZone = scanning;
+            buildZone(s, world, player.getPosition());
+            s.age = 0;
+        }
         BlockPos pos = player.getPosition();
         double distSq = (pos.getX() - s.centerX) * (pos.getX() - s.centerX)
                 + (pos.getY() - s.centerY) * (pos.getY() - s.centerY)
@@ -123,11 +137,12 @@ public final class ThermalWorldManager {
         s.centerX = center.getX();
         s.centerY = center.getY();
         s.centerZ = center.getZ();
+        final int radius = s.radius();
 
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        for (int bx = center.getX() - ZONE_RADIUS; bx <= center.getX() + ZONE_RADIUS; bx++) {
-            for (int by = center.getY() - ZONE_RADIUS; by <= center.getY() + ZONE_RADIUS; by++) {
-                for (int bz = center.getZ() - ZONE_RADIUS; bz <= center.getZ() + ZONE_RADIUS; bz++) {
+        for (int bx = center.getX() - radius; bx <= center.getX() + radius; bx++) {
+            for (int by = center.getY() - radius; by <= center.getY() + radius; by++) {
+                for (int bz = center.getZ() - radius; bz <= center.getZ() + radius; bz++) {
                     pos.setPos(bx, by, bz);
                     if (!world.isBlockLoaded(pos)) {
                         continue;
@@ -175,10 +190,11 @@ public final class ThermalWorldManager {
 
     /** Fire/lava behave as hot Dirichlet sources so the scanner shows a hot spot. */
     private static void applySourceClamps(Session s, World world, BlockPos center) {
+        final int radius = s.radius();
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        for (int bx = center.getX() - ZONE_RADIUS; bx <= center.getX() + ZONE_RADIUS; bx++) {
-            for (int by = center.getY() - ZONE_RADIUS; by <= center.getY() + ZONE_RADIUS; by++) {
-                for (int bz = center.getZ() - ZONE_RADIUS; bz <= center.getZ() + ZONE_RADIUS; bz++) {
+        for (int bx = center.getX() - radius; bx <= center.getX() + radius; bx++) {
+            for (int by = center.getY() - radius; by <= center.getY() + radius; by++) {
+                for (int bz = center.getZ() - radius; bz <= center.getZ() + radius; bz++) {
                     pos.setPos(bx, by, bz);
                     if (!world.isBlockLoaded(pos)) {
                         continue;
@@ -239,7 +255,7 @@ public final class ThermalWorldManager {
                     new long[] { pp.toLong() }, new float[] { (float) t }), player);
             return;
         }
-        int r = ZONE_RADIUS;
+        int r = s.radius();
         int count = (2 * r + 1) * (2 * r + 1) * (2 * r + 1);
         long[] packed = new long[count];
         float[] temps = new float[count];
