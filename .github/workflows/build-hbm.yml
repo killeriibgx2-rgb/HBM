@@ -1,8 +1,14 @@
 name: Build patched HBM
 
-# Manual on purpose: one patched-HBM build per batch, no repeated rebuilds.
+# Builds once per batch: fires when the patch stack (or this workflow) changes
+# on main. Manual re-runs via workflow_dispatch where token permissions allow.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/ntm-ce/**'
+      - '.github/workflows/build-hbm.yml'
 
 env:
   CE_REPO: Warfactory-Official/Hbm-s-Nuclear-Tech-CE
