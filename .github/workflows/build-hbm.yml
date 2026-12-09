@@ -1,0 +1,51 @@
+name: Build patched HBM
+
+# Manual on purpose: one patched-HBM build per batch, no repeated rebuilds.
+on:
+  workflow_dispatch:
+
+env:
+  CE_REPO: Warfactory-Official/Hbm-s-Nuclear-Tech-CE
+  CE_SHA: 60fea120417ee47ac36baba7e5146b9a580695b4
+
+jobs:
+  build-hbm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout addon repo (patches + docs)
+        uses: actions/checkout@v4
+        with:
+          path: addon
+
+      - name: Checkout NTM CE sources (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CE_REPO }}
+          ref: ${{ env.CE_SHA }}
+          path: ntm-ce
+
+      - name: Apply patches
+        run: |
+          cd ntm-ce
+          for p in ../addon/patches/ntm-ce/*.patch; do
+            echo "Applying $p"
+            git apply "$p"
+          done
+
+      - name: Set up GraalVM 25
+        uses: graalvm/setup-graalvm@v1
+        with:
+          distribution: graalvm
+          java-version: '25'
+
+      - name: Build patched mod
+        run: |
+          cd ntm-ce
+          chmod +x ./gradlew
+          ./gradlew releaseBuild
+
+      - name: Upload patched jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: hbm-ntm-ce-physics
+          path: ntm-ce/build/libs/*.jar

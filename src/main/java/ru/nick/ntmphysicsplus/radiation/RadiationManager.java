@@ -12,8 +12,6 @@ import net.minecraft.world.World;
 import net.minecraftforge.fml.common.FMLCommonHandler;
 import net.minecraftforge.items.IItemHandler;
 import net.minecraftforge.items.CapabilityItemHandler;
-import ru.nick.ntmphysicsplus.net.PacketRadiationSync;
-import ru.nick.ntmphysicsplus.net.PhysicsPlusNetwork;
 import ru.nick.ntmphysicsplus.radiation.core.Isotope;
 import ru.nick.ntmphysicsplus.radiation.core.RadSource;
 import ru.nick.ntmphysicsplus.radiation.core.RadiationField;
@@ -50,6 +48,23 @@ public final class RadiationManager {
     private static final Set<UUID> ONLINE = new HashSet<>();
     private static int tickCounter;
 
+    /**
+     * True when the patched HBM (with the in-tree radiation field) is present.
+     * In that case the addon's pilot radiation system stays off so only one
+     * system runs: the patched one, feeding HBM's native geiger/dose readouts.
+     */
+    public static final boolean PATCHED_HBM = detectPatchedHbm();
+
+    private static boolean detectPatchedHbm() {
+        try {
+            Class.forName("com.hbm.handler.radiation.FieldManager", false,
+                    RadiationManager.class.getClassLoader());
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private RadiationManager() {
     }
 
@@ -60,6 +75,9 @@ public final class RadiationManager {
     }
 
     public static void serverTick() {
+        if (PATCHED_HBM) {
+            return; // patched HBM runs the radiation system natively
+        }
         tickCounter++;
         if (FMLCommonHandler.instance().getMinecraftServerInstance() == null) {
             return;
@@ -96,8 +114,6 @@ public final class RadiationManager {
                 player.posX, player.posY + 1.0, player.posZ, s.sources, sigma, nowSeconds);
         s.dose += rate * STEP_DT;
         player.getEntityData().setDouble(DOSE_KEY, s.dose);
-        PhysicsPlusNetwork.CHANNEL.sendTo(
-                new PacketRadiationSync((float) rate, (float) s.dose), player);
     }
 
     /** Rebuilds the source list around the player from blocks, drops, containers and the inventory. */
