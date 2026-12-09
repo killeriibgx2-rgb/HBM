@@ -70,7 +70,6 @@ public class PhysicsPlusMain {
     public static void onServerTick(net.minecraftforge.fml.common.gameevent.TickEvent.ServerTickEvent event) {
         if (event.phase == net.minecraftforge.fml.common.gameevent.TickEvent.Phase.END) {
             ThermalWorldManager.serverTick();
-            ru.nick.ntmphysicsplus.radiation.RadiationManager.serverTick();
         }
     }
 }

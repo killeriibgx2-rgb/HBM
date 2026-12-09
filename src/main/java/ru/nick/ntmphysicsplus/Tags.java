@@ -7,7 +7,7 @@ public final class Tags {
 
     public static final String MODID = "ntmphysicsplus";
     public static final String MODNAME = "NTM Physics+";
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
 
     private Tags() {
     }
