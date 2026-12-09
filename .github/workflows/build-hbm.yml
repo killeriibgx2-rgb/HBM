@@ -60,8 +60,28 @@ jobs:
             exit 1
           fi
 
+      - name: Select player jar
+        shell: bash
+        run: |
+          cd ntm-ce/build/libs
+          echo "::notice::build/libs contents: $(ls)"
+          shopt -s nullglob
+          keep=()
+          for f in *.jar; do
+            case "$f" in
+              *-downgraded.jar|*-dev-shadow.jar|*-dev.jar|*-api.jar|*-sources.jar|*-javadoc.jar|*-java25*.jar|*-slim.jar) continue ;;
+            esac
+            keep+=("$f")
+          done
+          if [ "${#keep[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one player jar, found: ${keep[*]:-none} (all: $(ls))"
+            exit 1
+          fi
+          cp "${keep[0]}" ../../patched-hbm.jar
+          echo "::notice::selected ${keep[0]}"
+
       - name: Upload patched jar
         uses: actions/upload-artifact@v4
         with:
           name: hbm-ntm-ce-physics
-          path: ntm-ce/build/libs/*.jar
+          path: patched-hbm.jar
