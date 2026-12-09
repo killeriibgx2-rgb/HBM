@@ -247,10 +247,10 @@ index c8a5ad6c..83e7b17f 100644
          return sum;
 diff --git a/src/main/java/com/hbm/radiation/field/ContaminationField.java b/src/main/java/com/hbm/radiation/field/ContaminationField.java
 new file mode 100644
-index 00000000..bac0ee6f
+index 00000000..f62a3210
 --- /dev/null
 +++ b/src/main/java/com/hbm/radiation/field/ContaminationField.java
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,173 @@
 +package com.hbm.radiation.field;
 +
 +import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
@@ -394,27 +394,33 @@ index 00000000..bac0ee6f
 +    @Override
 +    public void readFromNBT(NBTTagCompound nbt) {
 +        exposure.clear();
-+        long[] keys = nbt.getLongArray("keys");
-+        long[] bits = nbt.getLongArray("values");
-+        int n = Math.min(keys.length, bits.length);
-+        for (int i = 0; i < n; i++) {
-+            exposure.put(keys[i], Double.longBitsToDouble(bits[i]));
++        int[] keyPairs = nbt.getIntArray("keys");
++        int[] valuePairs = nbt.getIntArray("values");
++        int n = Math.min(keyPairs.length, valuePairs.length) & ~1;
++        for (int i = 0; i < n; i += 2) {
++            long key = ((long) keyPairs[i] << 32) | (keyPairs[i + 1] & 0xFFFFFFFFL);
++            long bits = ((long) valuePairs[i] << 32) | (valuePairs[i + 1] & 0xFFFFFFFFL);
++            exposure.put(key, Double.longBitsToDouble(bits));
 +        }
 +    }
 +
 +    @Override
 +    public NBTTagCompound writeToNBT(NBTTagCompound compound) {
 +        int size = exposure.size();
-+        long[] keys = new long[size];
-+        long[] bits = new long[size];
++        int[] keyPairs = new int[size * 2];
++        int[] valuePairs = new int[size * 2];
 +        int i = 0;
 +        for (Long2DoubleOpenHashMap.Entry e : exposure.long2DoubleEntrySet()) {
-+            keys[i] = e.getLongKey();
-+            bits[i] = Double.doubleToLongBits(e.getDoubleValue());
-+            i++;
++            long key = e.getLongKey();
++            long bits = Double.doubleToLongBits(e.getDoubleValue());
++            keyPairs[i] = (int) (key >> 32);
++            keyPairs[i + 1] = (int) key;
++            valuePairs[i] = (int) (bits >> 32);
++            valuePairs[i + 1] = (int) bits;
++            i += 2;
 +        }
-+        compound.setLongArray("keys", keys);
-+        compound.setLongArray("values", bits);
++        compound.setIntArray("keys", keyPairs);
++        compound.setIntArray("values", valuePairs);
 +        return compound;
 +    }
 +}
