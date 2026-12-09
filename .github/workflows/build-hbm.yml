@@ -77,7 +77,7 @@ jobs:
             echo "::error::expected exactly one player jar, found: ${keep[*]:-none} (all: $(ls))"
             exit 1
           fi
-          cp "${keep[0]}" ../../patched-hbm.jar
+          cp "${keep[0]}" "$GITHUB_WORKSPACE/patched-hbm.jar"
           echo "::notice::selected ${keep[0]}"
 
       - name: Upload patched jar
@@ -85,3 +85,4 @@ jobs:
         with:
           name: hbm-ntm-ce-physics
           path: patched-hbm.jar
+          if-no-files-found: error
