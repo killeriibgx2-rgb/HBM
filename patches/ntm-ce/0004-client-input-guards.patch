@@ -1,0 +1,71 @@
+diff --git a/src/main/java/com/hbm/handler/WorldSpaceFPRender.java b/src/main/java/com/hbm/handler/WorldSpaceFPRender.java
+index 43363c007..7435866d7 100644
+--- a/src/main/java/com/hbm/handler/WorldSpaceFPRender.java
++++ b/src/main/java/com/hbm/handler/WorldSpaceFPRender.java
+@@ -126,7 +126,7 @@ public class WorldSpaceFPRender {
+ 				ticksActive = -1;
+ 			}
+ 			particles.add(new ParticleLightningHandGlow(Minecraft.getMinecraft().world, 0.156664F, -0.60966F, -0.252432F, 2+rand.nextFloat()*0.5F, 3+rand.nextInt(3)).color(0.8F, 0.9F, 1F, 1F));
+-		} else if(Keyboard.isKeyDown(Keyboard.KEY_I)) {
++		} else if(Keyboard.isCreated() && Keyboard.isKeyDown(Keyboard.KEY_I)) {
+ 			ticksActive = 0;
+ 			PacketDispatcher.wrapper.sendToServer(new AuxButtonPacket(0, 0, 0, 1000, 0));
+ 			wrapper = new AnimationWrapper(System.currentTimeMillis(), ResourceManager.lightning_fp_anim).onEnd(new EndResult(EndType.END, null));
+diff --git a/src/main/java/com/hbm/main/ModEventHandlerClient.java b/src/main/java/com/hbm/main/ModEventHandlerClient.java
+index da29d0539..212f5465a 100644
+--- a/src/main/java/com/hbm/main/ModEventHandlerClient.java
++++ b/src/main/java/com/hbm/main/ModEventHandlerClient.java
+@@ -370,7 +370,7 @@ public class ModEventHandlerClient {
+             JetpackHandler.clientTick(e);
+         }
+ 
+-        if (Keyboard.isKeyDown(Keyboard.KEY_F1) && Minecraft.getMinecraft().currentScreen != null) {
++        if (Keyboard.isCreated() && Keyboard.isKeyDown(Keyboard.KEY_F1) && Minecraft.getMinecraft().currentScreen != null) {
+ 
+             ComparableStack comp = canneryTimestamp > Clock.get_ms() - 100 ? lastCannery : null;
+ 
+@@ -387,7 +387,7 @@ public class ModEventHandlerClient {
+             }
+         }
+ 
+-        if (Keyboard.isKeyDown(HbmKeybinds.qmaw.getKeyCode()) && Minecraft.getMinecraft().currentScreen != null) {
++        if (Keyboard.isCreated() && Keyboard.isKeyDown(HbmKeybinds.qmaw.getKeyCode()) && Minecraft.getMinecraft().currentScreen != null) {
+ 
+             QuickManualAndWiki qmaw = qmawTimestamp > Clock.get_ms() - 100 ? lastQMAW : null;
+ 
+@@ -606,7 +606,7 @@ public class ModEventHandlerClient {
+             net.minecraft.client.renderer.Tessellator tes = net.minecraft.client.renderer.Tessellator.getInstance();
+             BufferBuilder buf = tes.getBuffer();
+             if (player.getHeldItemMainhand().getItem() instanceof ItemSwordCutter && ItemSwordCutter.clicked) {
+-                if (Mouse.isButtonDown(1) && ItemSwordCutter.startPos != null) {
++                if (Mouse.isCreated() && Mouse.isButtonDown(1) && ItemSwordCutter.startPos != null) {
+                     if (!(player.getHeldItemMainhand().getItem() instanceof ItemCrucible && ItemCrucible.getCharges(player.getHeldItemMainhand()) == 0)) {
+                         Vec3d pos1 = ItemSwordCutter.startPos;
+                         Vec3d pos2 = player.getLook(partialTicks);
+@@ -942,7 +942,7 @@ public class ModEventHandlerClient {
+ 
+             }
+         }
+-        if (Keyboard.isKeyDown(Keyboard.KEY_O) && Minecraft.getMinecraft().currentScreen == null) {
++        if (Keyboard.isCreated() && Keyboard.isKeyDown(Keyboard.KEY_O) && Minecraft.getMinecraft().currentScreen == null) {
+             PacketDispatcher.wrapper.sendToServer(new AuxButtonPacket(0, 0, 0, 999, 0));
+         }
+         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+@@ -1365,7 +1365,7 @@ public class ModEventHandlerClient {
+ 
+         if (hazInfo != null) {
+ 
+-            if (Keyboard.isKeyDown(Keyboard.KEY_LSHIFT)) {
++            if (Keyboard.isCreated() && Keyboard.isKeyDown(Keyboard.KEY_LSHIFT)) {
+                 list.add(TextFormatting.GOLD + I18nUtil.resolveKey("hazard.prot"));
+                 for (HazardClass clazz : hazInfo) {
+                     list.add(TextFormatting.YELLOW + "  " + I18nUtil.resolveKey(clazz.lang));
+@@ -1386,7 +1386,7 @@ public class ModEventHandlerClient {
+         /// ARMOR MODS ///
+         if (stack.getItem() instanceof ItemArmor && ArmorModHandler.hasMods(stack)) {
+ 
+-            if (!Keyboard.isKeyDown(Keyboard.KEY_LSHIFT) && !(Minecraft.getMinecraft().currentScreen instanceof GUIArmorTable)) {
++            if (!(Keyboard.isCreated() && Keyboard.isKeyDown(Keyboard.KEY_LSHIFT)) && !(Minecraft.getMinecraft().currentScreen instanceof GUIArmorTable)) {
+ 
+                 list.add(I18nUtil.resolveKey("desc.tooltip.holdarmor", "LSHIFT"));
+ 
