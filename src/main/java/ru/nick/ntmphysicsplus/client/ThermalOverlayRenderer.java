@@ -32,6 +32,9 @@ public final class ThermalOverlayRenderer {
 
     @SubscribeEvent
     public static void onRenderWorldLast(RenderWorldLastEvent event) {
+        if (!ru.nick.ntmphysicsplus.PhysicsPlusConfig.thermalEngineEnabled) {
+            return;
+        }
         Minecraft mc = Minecraft.getMinecraft();
         EntityPlayer player = mc.player;
         if (player == null || ClientThermalCache.entries().isEmpty()) {
