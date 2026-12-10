@@ -1,0 +1,141 @@
+diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+index 9476dae81..644230241 100644
+--- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
++++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+@@ -113,6 +113,8 @@ public final class FieldManager {
+         int tick;
+         /** Sources found in the last two parity passes (x += 2 rotation). */
+         final List<RadSource>[] parity = new List[]{new ArrayList<RadSource>(), new ArrayList<RadSource>()};
++        /** Dynamic sources (drops, containers, inventories, contamination), replaced wholesale each scan. */
++        volatile List<RadSource> dynamic = java.util.Collections.emptyList();
+         volatile List<RadSource> snapshot = Collections.emptyList();
+         volatile long gen;
+         volatile long snapshotGen = -1;
+@@ -157,9 +159,10 @@ public final class FieldManager {
+                 WORKERS.submit(() -> {
+                     long t0 = System.nanoTime();
+                     try {
+-                        List<RadSource> found = scanWorld(w, phase);
++                        ScanResult res = scanWorld(w, phase);
+                         synchronized (fs.transientLock) {
+-                            fs.parity[phase] = found;
++                            fs.parity[phase] = res.blocks;
++                            fs.dynamic = res.dynamic;
+                             fs.snapshotDirty = true;
+                             fs.gen++;
+                         }
+@@ -309,9 +312,14 @@ public final class FieldManager {
+                     keys.next();
+                     keys.remove();
+                 }
+-                List<RadSource> out = new ArrayList<>(st.parity[0].size() + st.parity[1].size() + st.transientSources.size());
++                List<RadSource> dyn = st.dynamic;
++                List<RadSource> out = new ArrayList<>(st.parity[0].size() + st.parity[1].size() + st.transientSources.size()
++                        + (dyn == null ? 0 : dyn.size()));
+                 out.addAll(st.parity[0]);
+                 out.addAll(st.parity[1]);
++                if (dyn != null) {
++                    out.addAll(dyn);
++                }
+                 out.addAll(st.transientSources.values());
+                 st.snapshot = Collections.unmodifiableList(out);
+                 st.snapshotGen = st.gen;
+@@ -331,8 +339,19 @@ public final class FieldManager {
+         return RadSource.MIX_DEFAULT;
+     }
+ 
+-    private static List<RadSource> scanWorld(World world, int phase) {
+-        List<RadSource> out = new ArrayList<>();
++    private static final class ScanResult {
++        final List<RadSource> blocks;
++        final List<RadSource> dynamic;
++        ScanResult(List<RadSource> blocks, List<RadSource> dynamic) {
++            this.blocks = blocks;
++            this.dynamic = dynamic;
++        }
++    }
++
++    private static ScanResult scanWorld(World world, int phase) {
++        List<RadSource> blocks = new ArrayList<>();
++        List<RadSource> dynamic = new ArrayList<>();
++        java.util.HashSet<Long> seenBlocks = new java.util.HashSet<>();
+         double limitSq = (double) CONTAINER_RADIUS * CONTAINER_RADIUS;
+ 
+         // entity / tile entity lists are only safe to enumerate on the main
+@@ -372,8 +391,8 @@ public final class FieldManager {
+                             cached = sourceStrength(HazardSystem.getRawRadsFromBlock(block));
+                             blockCache.put(block, cached);
+                         }
+-                        if (cached > 0.0) {
+-                            out.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached, Isotope.CONSTANT, -1,
++                        if (cached > 0.0 && seenBlocks.add(net.minecraft.util.math.BlockPos.asLong(x, y, z))) {
++                            blocks.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached, Isotope.CONSTANT, -1,
+                                     mixForName(block.getRegistryName() != null
+                                             ? block.getRegistryName().getPath() : "")));
+                         }
+@@ -386,7 +405,7 @@ public final class FieldManager {
+                 if (dx * dx + dy * dy + dz * dz > limitSq) {
+                     continue;
+                 }
+-                addStackSource(out, item.getItem(), item.posX, item.posY, item.posZ);
++                addStackSource(dynamic, item.getItem(), item.posX, item.posY, item.posZ);
+             }
+ 
+             for (TileEntity te : tes) {
+@@ -397,7 +416,7 @@ public final class FieldManager {
+                 }
+                 double s0 = containerStrength(te);
+                 if (s0 > 0.0) {
+-                    out.add(new RadSource(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5,
++                    dynamic.add(new RadSource(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5,
+                             s0, Isotope.CONSTANT, -1));
+                 }
+             }
+@@ -413,14 +432,14 @@ public final class FieldManager {
+                 own += stackStrength(stack);
+             }
+             if (own > 0.0) {
+-                out.add(new RadSource(player.posX, player.posY + 1.0, player.posZ, own,
++                dynamic.add(new RadSource(player.posX, player.posY + 1.0, player.posZ, own,
+                         Isotope.CONSTANT, -1));
+             }
+ 
+             ContaminationField.get(world).collectSources(center.getX(), center.getY(), center.getZ(),
+-                    limitSq, out, world.getTotalWorldTime() / 20.0);
++                    limitSq, dynamic, world.getTotalWorldTime() / 20.0);
+         }
+-        return out;
++        return new ScanResult(blocks, dynamic);
+     }
+ 
+     private static double stackStrength(ItemStack stack) {
+@@ -440,8 +459,12 @@ public final class FieldManager {
+     /** Emission of items stored inside a container (chest, machine) is slightly
+      *  attenuated by the container itself. */
+     private static final double CONTAINER_FACTOR = 0.9;
++    /** Rad-resistant crates (tungsten) mute their contents by 95%. */
++    private static final double RAD_CRATE_FACTOR = 0.05;
+ 
+     private static double containerStrength(TileEntity te) {
++        double factor = te.getBlockType() instanceof com.hbm.blocks.generic.BlockStorageCrateRadResistant
++                ? RAD_CRATE_FACTOR : CONTAINER_FACTOR;
+         double sum = 0.0;
+         IItemHandler handler = te.hasCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
+                 ? te.getCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
+@@ -450,14 +473,14 @@ public final class FieldManager {
+             for (int slot = 0; slot < handler.getSlots(); slot++) {
+                 sum += stackStrength(handler.getStackInSlot(slot));
+             }
+-            return sum * CONTAINER_FACTOR;
++            return sum * factor;
+         }
+         if (te instanceof IInventory) {
+             IInventory inv = (IInventory) te;
+             for (int slot = 0; slot < inv.getSizeInventory(); slot++) {
+                 sum += stackStrength(inv.getStackInSlot(slot));
+             }
+-            return sum * CONTAINER_FACTOR;
++            return sum * factor;
+         }
+         return sum;
+     }

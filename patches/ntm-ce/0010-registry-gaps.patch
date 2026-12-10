@@ -1,0 +1,46 @@
+diff --git a/src/main/java/com/hbm/hazard/HazardRegistry.java b/src/main/java/com/hbm/hazard/HazardRegistry.java
+index d5693b214..7b43d83a1 100644
+--- a/src/main/java/com/hbm/hazard/HazardRegistry.java
++++ b/src/main/java/com/hbm/hazard/HazardRegistry.java
+@@ -361,6 +361,7 @@ public class HazardRegistry {
+ 		registerRTGPellet(pellet_rtg_lead, pb209 * rtg, 0, 7F, 50F);
+ 		registerRTGPellet(pellet_rtg_gold, au198 * rtg, 0, 5F);
+ 		registerRTGPellet(pellet_rtg_americium, am241 * rtg, 0);
++		registerRTGPellet(pellet_rtg_balefire, bf * rtg, 0, 10F);
+ 		HazardSystem.register(new ItemStack(pellet_rtg_depleted, 1, EnumDepletedRTGMaterial.NEPTUNIUM.ordinal()), makeData(RADIATION, np237 * rtg));
+ 
+ 		HazardSystem.register(new ItemStack(ModItems.pile_rod, 1, EnumPileRod.RA226BE.ordinal()), makeData(RADIATION, rabe * billet * 3));
+@@ -392,6 +393,15 @@ public class HazardRegistry {
+ 		registerBreedingRodRadiation(ItemBreedingRod.BreedingRodType.WASTE, wst);
+ 		registerBreedingRodRadiation(ItemBreedingRod.BreedingRodType.URANIUM, u);
+ 
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.RA226BE.ordinal(), rabe * rod_dual, rabe * rod_dual * 0.4F, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.PO210BE.ordinal(), pobe * rod_dual, pobe * rod_dual * 0.1F, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.NU.ordinal(), u * rod_dual, wst * rod_dual * 10F, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.PU239.ordinal(), pu239 * rod_dual, wst * rod_dual * 12.5F, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.RGP.ordinal(), purg * rod_dual, wst * rod_dual * 5F, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.WASTE.ordinal(), wst * rod_dual, wst * rod_dual * 2F, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.THORIUM.ordinal(), th232 * rod_dual, thf * rod_dual, false);
++		registerOtherFuel(pile_rod, com.hbm.items.machine.ItemPileRodMK2.EnumPileRod.THORIUM_FUEL.ordinal(), thf * rod_dual, wst * rod_dual * 7.5F, false);
++
+ 		registerRBMKRod(rbmk_fuel_ueu, u * rod_rbmk, wst * rod_rbmk * 20F);
+ 		registerRBMKRod(rbmk_fuel_meu, uf * rod_rbmk, wst * rod_rbmk * 21.5F);
+ 		registerRBMKRod(rbmk_fuel_heu233, u233 * rod_rbmk, wst * rod_rbmk * 31F);
+@@ -470,6 +480,17 @@ public class HazardRegistry {
+ 		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet, ItemWatzPellet.EnumWatzType.NQD), makeData(RADIATION, u235 * ingot * 4));
+ 		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet, ItemWatzPellet.EnumWatzType.NQR), makeData(RADIATION, pu239 * ingot * 4));
+ 
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.SCHRABIDIUM), makeData(RADIATION, sa326 * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.HES), makeData(RADIATION, saf * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.MES), makeData(RADIATION, saf * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.LES), makeData(RADIATION, saf * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.HEN), makeData(RADIATION, np237 * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.MEU), makeData(RADIATION, uf * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.MEP), makeData(RADIATION, purg * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.DU), makeData(RADIATION, u238 * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.NQD), makeData(RADIATION, u235 * ingot * 4 * 10));
++		HazardSystem.register(DictFrame.fromOne(ModItems.watz_pellet_depleted, ItemWatzPellet.EnumWatzType.NQR), makeData(RADIATION, pu239 * ingot * 4 * 10));
++
+ 
+ 		registerPWRFuel(EnumPWRFuel.MEU, uf * billet * 2);
+ 		registerPWRFuel(EnumPWRFuel.HEU233, u233 * billet * 2);
