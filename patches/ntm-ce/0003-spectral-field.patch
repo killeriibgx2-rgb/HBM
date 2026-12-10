@@ -1,5 +1,5 @@
 diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
-index 83e7b17f4..277c9f325 100644
+index 83e7b17f4..a52fce975 100644
 --- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
 +++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
 @@ -1,16 +1,20 @@
@@ -107,6 +107,7 @@ index 83e7b17f4..277c9f325 100644
 +    /** Rate-cache maps are rebuilt (and previous kept) at this size. */
 +    private static final int RATE_CACHE_SOFT_CAP = 20_000;
 +
++    private static final AtomicInteger THREAD_ID = new AtomicInteger();
 +    private static final ExecutorService WORKERS = Executors.newFixedThreadPool(
 +            Math.max(1, Runtime.getRuntime().availableProcessors() - 1),
 +            r -> {
@@ -114,7 +115,6 @@ index 83e7b17f4..277c9f325 100644
 +                t.setDaemon(true);
 +                return t;
 +            });
-+    private static final AtomicInteger THREAD_ID = new AtomicInteger();
 +    private static final Map<World, WState> STATES = new ConcurrentHashMap<>();
 +
 +    /** Per-world driver state: counters, transient emitters, scan halves and
