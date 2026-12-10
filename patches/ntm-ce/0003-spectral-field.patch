@@ -1,0 +1,1627 @@
+diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+index 83e7b17f..e46ed676 100644
+--- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
++++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+@@ -5,12 +5,16 @@ import com.hbm.hazard.HazardSystem;
+ import com.hbm.radiation.field.ContaminationField;
+ import com.hbm.radiation.field.Isotope;
+ import com.hbm.radiation.field.RadMaterials;
++import com.hbm.radiation.field.RadShield;
+ import com.hbm.radiation.field.RadSource;
+ import com.hbm.radiation.field.RadiationField;
+ import com.hbm.radiation.field.SigmaSampler;
++import com.hbm.radiation.field.Spectrum;
++import com.hbm.util.ContaminationUtil;
+ import net.minecraft.block.Block;
+ import net.minecraft.entity.item.EntityItem;
+ import net.minecraft.entity.player.EntityPlayer;
++import net.minecraft.init.Blocks;
+ import net.minecraft.inventory.IInventory;
+ import net.minecraft.item.ItemStack;
+ import net.minecraft.tileentity.TileEntity;
+@@ -21,25 +25,31 @@ import net.minecraftforge.items.CapabilityItemHandler;
+ import net.minecraftforge.items.IItemHandler;
+ 
+ import java.util.ArrayList;
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.atomic.AtomicInteger;
+ 
+ /**
+- * Server-side driver of the new radiation field. Replaces the legacy section
+- * diffusion system: sources come from the hazard registry (placed blocks,
+- * dropped items, container contents, player inventories) plus transient
+- * drops registered by dynamic emitters via {@code incrementRad}; the dose
+- * rate at any point is the source superposition with material attenuation,
+- * and accumulated player dose lives in the native {@link HbmLivingProps} so
+- * the geiger counter, dose bar, anti-rad pills and radiation effects all
+- * work unchanged on our numbers.
++ * Server-side driver of the spectral radiation field. Sources come from the
++ * hazard registry (placed blocks, dropped items, container contents, player
++ * inventories), from accumulated block activity (fast activation + fallout)
++ * and from transient emitter drops ({@code incrementRad}). The spectral field
++ * (gamma / fast neutrons / slow neutrons with moderation) is computed in
++ * parallel on a worker pool sized to the available CPU cores; the main thread
++ * only applies doses through the native {@link ContaminationUtil} path so the
++ * geiger, dose bar, effects and item activation all work on our numbers.
++ *
++ * @author NTM Physics+
+  */
+ public final class FieldManager {
+ 
+     /** Source term S0 ((rad/s)·m²) for a hazard-registry value v: linear below the
+      *  yellow-waste anchor (v=150 -> 7.5 rad/s at 1 m), log-compressed above, hard
+-     *  ceiling 500 rad/s at 1 m. Same relative balance as the design table. */
++     *  ceiling 500 rad/s at 1 m. */
+     public static double sourceStrength(double v) {
+         if (v <= 0) {
+             return 0.0;
+@@ -48,14 +58,30 @@ public final class FieldManager {
+         return Math.min(s0, 4.0 * Math.PI * 500.0);
+     }
+ 
+-    private static final int SCAN_RADIUS = 16;
++    private static final int SCAN_RADIUS = 48;        // source discovery, matches ray range
++    private static final int CONTAINER_RADIUS = 64;   // dropped items / tile entities
++    private static final int ACCUM_RADIUS = 12;       // block activity accumulation
+     private static final int SCAN_TICKS = 40;
+     private static final int STEP_TICKS = 10;
+     private static final double STEP_DT = STEP_TICKS / 20.0;
++    private static final double ACCUM_DT = 4.0 * SCAN_TICKS / 20.0; // 4 accumulation phases
+     private static final double TRANSIENT_HALF_LIFE = 60.0;
+ 
++    /** Item activation (neutron activation) tuning. */
++    private static final double ACT_ITEM_GAIN = 0.009;      // NBT units per (rad/s)·s
++    private static final double ACT_ITEM_THRESHOLD = 1.0;   // rad/s to start activating
++
+     private static final List<RadSource> TRANSIENT = new ArrayList<>();
+-    private static final Map<World, List<RadSource>> CACHE = new HashMap<>();
++    private static final Map<World, List<RadSource>> CACHE = new ConcurrentHashMap<>();
++    private static final Map<World, ConcurrentLinkedQueue<BlockPos>> PENDING_SWAPS = new ConcurrentHashMap<>();
++    private static final AtomicInteger THREAD_ID = new AtomicInteger();
++    private static final ExecutorService WORKERS = Executors.newFixedThreadPool(
++            Math.max(1, Runtime.getRuntime().availableProcessors() - 1),
++            r -> {
++                Thread t = new Thread(r, "hbm-rad-" + THREAD_ID.incrementAndGet());
++                t.setDaemon(true);
++                return t;
++            });
+     private static int tickCounter;
+ 
+     private FieldManager() {
+@@ -64,29 +90,48 @@ public final class FieldManager {
+     public static void serverTick(WorldServer world) {
+         tickCounter++;
+         if (tickCounter % SCAN_TICKS == 0) {
+-            CACHE.put(world, scanWorld(world));
+-            contaminatePass(world, SCAN_TICKS / 20.0);
++            final int phase = (int) ((tickCounter / SCAN_TICKS) & 1);
++            final int accumPhase = (int) ((tickCounter / SCAN_TICKS) & 3);
++            final WorldServer w = world;
++            WORKERS.submit(() -> {
++                try {
++                    CACHE.put(w, scanWorld(w, phase));
++                    accumulatePass(w, accumPhase);
++                } catch (Throwable ignored) {
++                    // world may have unloaded mid-job
++                }
++            });
+         }
++        applyPendingSwaps(world);
+         if (tickCounter % STEP_TICKS != 0) {
+             return;
+         }
+         List<RadSource> sources = sourcesFor(world);
+         double now = world.getTotalWorldTime() / 20.0;
+-        for (net.minecraft.entity.player.EntityPlayer p : world.playerEntities) {
+-            double rate = RadiationField.doseRateAt(p.posX, p.posY + 1.0, p.posZ,
+-                    sources, worldSigma(world), now);
+-            double mod = com.hbm.util.ContaminationUtil.calculateRadiationMod(p);
+-            double dose = HbmLivingProps.getRadiation(p) + rate * STEP_DT * mod;
+-            HbmLivingProps.setRadiation(p, dose);
++        for (EntityPlayer p : world.playerEntities) {
++            Spectrum spec = RadiationField.spectrumAt(p.posX, p.posY + 1.0, p.posZ,
++                    sources, worldShield(world), now);
++            // native dosing path: writes radEnv (item activation), applies armor
++            ContaminationUtil.contaminate(p, ContaminationUtil.HazardType.RADIATION,
++                    ContaminationUtil.ContaminationType.CREATIVE, spec.weighted() * STEP_DT);
++            if (tickCounter % 20 == 0 && spec.total() > ACT_ITEM_THRESHOLD) {
++                ContaminationUtil.neutronActivateInventory(p, spec.total() * ACT_ITEM_GAIN,
++                        (float) ContaminationField.actDecay(1.0));
++            }
+         }
+     }
+ 
+-    /** Dose rate at a point, rad/s — the value every display reads. */
+-    public static double rateAt(World world, double x, double y, double z) {
+-        return RadiationField.doseRateAt(x, y, z, sourcesFor(world), worldSigma(world),
++    /** Spectral dose rates at a point (rad/s per component). */
++    public static Spectrum spectrumAt(World world, double x, double y, double z) {
++        return RadiationField.spectrumAt(x, y, z, sourcesFor(world), worldShield(world),
+                 world.getTotalWorldTime() / 20.0);
+     }
+ 
++    /** Plain absorbed reading at a point, rad/s — what every display reads. */
++    public static double rateAt(World world, double x, double y, double z) {
++        return spectrumAt(world, x, y, z).total();
++    }
++
+     /** Registers a transient emitter drop (legacy {@code incrementRad} path). */
+     public static void addTransient(World world, BlockPos pos, double amount) {
+         double s0 = sourceStrength(amount);
+@@ -95,12 +140,13 @@ public final class FieldManager {
+         }
+         synchronized (TRANSIENT) {
+             TRANSIENT.add(new RadSource(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
+-                    s0, Isotope.CONSTANT, world.getTotalWorldTime() / 20.0));
++                    s0, Isotope.CONSTANT, world.getTotalWorldTime() / 20.0, RadSource.MIX_NEUTRON));
+         }
+     }
+ 
+     public static void clear(World world) {
+         CACHE.remove(world);
++        PENDING_SWAPS.remove(world);
+         synchronized (TRANSIENT) {
+             TRANSIENT.clear();
+         }
+@@ -109,7 +155,7 @@ public final class FieldManager {
+     private static List<RadSource> sourcesFor(World world) {
+         List<RadSource> cached = CACHE.get(world);
+         if (cached == null) {
+-            cached = scanWorld(world);
++            cached = scanWorld(world, 0);
+             CACHE.put(world, cached);
+         }
+         double now = world.getTotalWorldTime() / 20.0;
+@@ -125,16 +171,26 @@ public final class FieldManager {
+         return out;
+     }
+ 
+-    private static List<RadSource> scanWorld(World world) {
++    private static double[] mixForName(String name) {
++        if (name.contains("neutron") || name.contains("demon") || name.contains("reactor")
++                || name.contains("rbmk") || name.contains("watz") || name.contains("source")
++                || name.contains("_be") || name.contains("radsource")) {
++            return RadSource.MIX_NEUTRON;
++        }
++        return RadSource.MIX_DEFAULT;
++    }
++
++    private static List<RadSource> scanWorld(World world, int phase) {
+         List<RadSource> out = new ArrayList<>();
+-        Map<Block, Double> blockCache = new HashMap<>();
+-        double now = world.getTotalWorldTime() / 20.0;
++        double limitSq = (double) CONTAINER_RADIUS * CONTAINER_RADIUS;
+ 
+-        for (net.minecraft.entity.player.EntityPlayer player : world.playerEntities) {
++        for (EntityPlayer player : world.playerEntities) {
+             BlockPos center = player.getPosition();
+ 
++            // placed radioactive blocks: x-parity rotation covers everything in 2 passes
++            Map<Block, Double> blockCache = new java.util.HashMap<>();
+             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+-            for (int x = center.getX() - SCAN_RADIUS; x <= center.getX() + SCAN_RADIUS; x++) {
++            for (int x = center.getX() - SCAN_RADIUS + phase; x <= center.getX() + SCAN_RADIUS; x += 2) {
+                 for (int y = center.getY() - SCAN_RADIUS; y <= center.getY() + SCAN_RADIUS; y++) {
+                     for (int z = center.getZ() - SCAN_RADIUS; z <= center.getZ() + SCAN_RADIUS; z++) {
+                         pos.setPos(x, y, z);
+@@ -148,15 +204,14 @@ public final class FieldManager {
+                             blockCache.put(block, cached);
+                         }
+                         if (cached > 0.0) {
+-                            out.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached,
+-                                    Isotope.CONSTANT, -1));
++                            out.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached, Isotope.CONSTANT, -1,
++                                    mixForName(block.getRegistryName() != null
++                                            ? block.getRegistryName().getPath() : "")));
+                         }
+                     }
+                 }
+             }
+ 
+-            double limitSq = (double) SCAN_RADIUS * SCAN_RADIUS;
+-
+             for (Object entity : world.loadedEntityList) {
+                 if (!(entity instanceof EntityItem)) {
+                     continue;
+@@ -166,11 +221,7 @@ public final class FieldManager {
+                 if (dx * dx + dy * dy + dz * dz > limitSq) {
+                     continue;
+                 }
+-                double s0 = sourceStrength(HazardSystem.getTotalRadsFromStack(item.getItem()))
+-                        + ContaminationField.emissionFromStack(item.getItem());
+-                if (s0 > 0.0) {
+-                    out.add(new RadSource(item.posX, item.posY, item.posZ, s0, Isotope.CONSTANT, -1));
+-                }
++                addStackSource(out, item.getItem(), item.posX, item.posY, item.posZ);
+             }
+ 
+             for (TileEntity te : world.loadedTileEntityList) {
+@@ -188,16 +239,13 @@ public final class FieldManager {
+ 
+             double own = 0.0;
+             for (ItemStack stack : player.inventory.mainInventory) {
+-                own += sourceStrength(HazardSystem.getRawRadsFromStack(stack))
+-                        + ContaminationField.emissionFromStack(stack);
++                own += stackStrength(stack);
+             }
+             for (ItemStack stack : player.inventory.armorInventory) {
+-                own += sourceStrength(HazardSystem.getRawRadsFromStack(stack))
+-                        + ContaminationField.emissionFromStack(stack);
++                own += stackStrength(stack);
+             }
+             for (ItemStack stack : player.inventory.offHandInventory) {
+-                own += sourceStrength(HazardSystem.getRawRadsFromStack(stack))
+-                        + ContaminationField.emissionFromStack(stack);
++                own += stackStrength(stack);
+             }
+             if (own > 0.0) {
+                 out.add(new RadSource(player.posX, player.posY + 1.0, player.posZ, own,
+@@ -205,47 +253,148 @@ public final class FieldManager {
+             }
+ 
+             ContaminationField.get(world).collectSources(center.getX(), center.getY(), center.getZ(),
+-                    limitSq, out, now);
++                    limitSq, out, world.getTotalWorldTime() / 20.0);
+         }
+         return out;
+     }
+ 
++    private static double stackStrength(ItemStack stack) {
++        return sourceStrength(HazardSystem.getTotalRadsFromStack(stack))
++                + ContaminationField.emissionFromStack(stack);
++    }
++
++    private static void addStackSource(List<RadSource> out, ItemStack stack, double x, double y, double z) {
++        double s0 = stackStrength(stack);
++        if (s0 > 0.0) {
++            out.add(new RadSource(x, y, z, s0, Isotope.CONSTANT, -1,
++                    mixForName(stack.getItem() != null && stack.getItem().getRegistryName() != null
++                            ? stack.getItem().getRegistryName().getPath() : "")));
++        }
++    }
++
++    private static double containerStrength(TileEntity te) {
++        double sum = 0.0;
++        IItemHandler handler = te.hasCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
++                ? te.getCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
++                : null;
++        if (handler != null) {
++            for (int slot = 0; slot < handler.getSlots(); slot++) {
++                sum += stackStrength(handler.getStackInSlot(slot));
++            }
++            return sum;
++        }
++        if (te instanceof IInventory) {
++            IInventory inv = (IInventory) te;
++            for (int slot = 0; slot < inv.getSizeInventory(); slot++) {
++                sum += stackStrength(inv.getStackInSlot(slot));
++            }
++        }
++        return sum;
++    }
++
+     /**
+-     * Accumulates surface contamination: strongly irradiated exposed top-layer
+-     * blocks slowly become radioactive (level 1..8) and start emitting
+-     * themselves until decontaminated.
++     * Accumulates block radioactivity around players: fast induced activation
++     * (all materials, decaying, doors excluded) on the volume and persistent
++     * fallout on exposed top surfaces; heavily fallen-out surfaces turn into
++     * visible waste blocks.
+      */
+-    private static void contaminatePass(WorldServer world, double dtSeconds) {
++    private static void accumulatePass(WorldServer world, int phase) {
+         List<RadSource> sources = sourcesFor(world);
+         if (sources.isEmpty()) {
+             return;
+         }
+         ContaminationField field = ContaminationField.get(world);
+-        for (net.minecraft.entity.player.EntityPlayer player : world.playerEntities) {
++        double now = world.getTotalWorldTime() / 20.0;
++        RadiationField.ShieldSampler shields = worldShield(world);
++        int ox = phase & 1, oz = (phase >> 1) & 1;
++
++        for (EntityPlayer player : world.playerEntities) {
+             BlockPos center = player.getPosition();
+-            int cx = center.getX(), cz = center.getZ();
+-            for (int x = cx - SCAN_RADIUS; x <= cx + SCAN_RADIUS; x += 2) {
+-                for (int z = cz - SCAN_RADIUS; z <= cz + SCAN_RADIUS; z += 2) {
+-                    int top = topSurfaceY(world, x, center.getY(), z);
+-                    if (top == Integer.MIN_VALUE) {
+-                        continue;
++            int cx = center.getX(), cy = center.getY(), cz = center.getZ();
++            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++
++            for (int x = cx - ACCUM_RADIUS + ox; x <= cx + ACCUM_RADIUS; x += 2) {
++                for (int z = cz - ACCUM_RADIUS + oz; z <= cz + ACCUM_RADIUS; z += 2) {
++                    int top = topSurfaceY(world, x, cy, z);
++                    if (top != Integer.MIN_VALUE) {
++                        double px = x + 0.5, py = top + 1.02, pz = z + 0.5;
++                        if (roughRate(sources, px, py, pz) > ContaminationField.THRESHOLD) {
++                            double rate = RadiationField.doseRateAt(px, py, pz, sources, shields, now);
++                            BlockPos surface = new BlockPos(x, top, z);
++                            field.expose(surface, rate, ACCUM_DT);
++                            maybeSwapToWaste(world, surface, field);
++                        }
+                     }
+-                    double px = x + 0.5, py = top + 1.02, pz = z + 0.5;
+-                    if (roughRate(sources, px, py, pz) <= ContaminationField.THRESHOLD) {
+-                        continue; // cheap upper bound prune
++                    // volume activation: every block in the column
++                    for (int y = cy - ACCUM_RADIUS; y <= cy + ACCUM_RADIUS; y++) {
++                        pos.setPos(x, y, z);
++                        if (!world.isBlockLoaded(pos)) {
++                            continue;
++                        }
++                        RadShield sh = shields.shieldAt(x + 0.5, y + 0.5, z + 0.5);
++                        if (sh == null || sh.accumulate <= 0) {
++                            continue; // air and doors never activate
++                        }
++                        double rough = roughRate(sources, x + 0.5, y + 0.5, z + 0.5);
++                        if (rough < 0.2) {
++                            field.decayOnly(pos, ACCUM_DT);
++                            continue;
++                        }
++                        double rate = RadiationField.doseRateAt(x + 0.5, y + 0.5, z + 0.5,
++                                sources, shields, now);
++                        if (rate > 0.1) {
++                            field.activate(pos, rate, ACCUM_DT, sh.accumulate);
++                        } else {
++                            field.decayOnly(pos, ACCUM_DT);
++                        }
+                     }
+-                    double rate = RadiationField.doseRateAt(px, py, pz, sources, worldSigma(world),
+-                            world.getTotalWorldTime() / 20.0);
+-                    field.expose(new BlockPos(x, top, z), rate, dtSeconds);
+                 }
+             }
+         }
+     }
+ 
++    private static void maybeSwapToWaste(WorldServer world, BlockPos pos, ContaminationField field) {
++        if (field.levelAt(pos) < 3) {
++            return;
++        }
++        Block block = world.getBlockState(pos).getBlock();
++        if (block == Blocks.GRASS || block == Blocks.DIRT || block == Blocks.GRASS_PATH
++                || block == Blocks.MYCELIUM || block == Blocks.TALLGRASS || block == Blocks.DOUBLE_PLANT
++                || block == Blocks.LEAVES || block == Blocks.LEAVES2 || block == Blocks.SAND) {
++            PENDING_SWAPS.computeIfAbsent(world, w -> new ConcurrentLinkedQueue<>())
++                    .add(new BlockPos(pos));
++        }
++    }
++
++    private static void applyPendingSwaps(WorldServer world) {
++        ConcurrentLinkedQueue<BlockPos> queue = PENDING_SWAPS.get(world);
++        if (queue == null) {
++            return;
++        }
++        BlockPos pos;
++        while ((pos = queue.poll()) != null) {
++            if (!world.isBlockLoaded(pos)) {
++                continue;
++            }
++            Block block = world.getBlockState(pos).getBlock();
++            if (block == Blocks.GRASS || block == Blocks.DIRT || block == Blocks.GRASS_PATH) {
++                world.setBlockState(pos, com.hbm.blocks.ModBlocks.waste_earth.getDefaultState());
++            } else if (block == Blocks.MYCELIUM) {
++                world.setBlockState(pos, com.hbm.blocks.ModBlocks.waste_mycelium.getDefaultState());
++            } else if (block == Blocks.TALLGRASS || block == Blocks.DOUBLE_PLANT) {
++                world.setBlockState(pos, com.hbm.blocks.ModBlocks.waste_grass_tall.getDefaultState());
++            } else if (block == Blocks.LEAVES || block == Blocks.LEAVES2) {
++                world.setBlockState(pos, com.hbm.blocks.ModBlocks.waste_leaves.getDefaultState());
++            } else if (block == Blocks.SAND) {
++                world.setBlockState(pos, com.hbm.blocks.ModBlocks.waste_trinitite.getDefaultState());
++            }
++        }
++    }
++
+     /** Y of the highest solid block with a non-solid block above it, or MIN_VALUE. */
+     private static int topSurfaceY(World world, int x, int midY, int z) {
+-        int top = midY + SCAN_RADIUS;
+-        int bottom = midY - SCAN_RADIUS;
++        int top = midY + ACCUM_RADIUS;
++        int bottom = midY - ACCUM_RADIUS;
+         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+         for (int y = top; y >= bottom; y--) {
+             pos.setPos(x, y, z);
+@@ -278,28 +427,17 @@ public final class FieldManager {
+         return sum;
+     }
+ 
+-    private static double containerStrength(TileEntity te) {
+-        double sum = 0.0;
+-        IItemHandler handler = te.hasCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
+-                ? te.getCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
+-                : null;
+-        if (handler != null) {
+-            for (int slot = 0; slot < handler.getSlots(); slot++) {
+-                ItemStack stack = handler.getStackInSlot(slot);
+-                sum += sourceStrength(HazardSystem.getTotalRadsFromStack(stack))
+-                        + ContaminationField.emissionFromStack(stack);
+-            }
+-            return sum;
+-        }
+-        if (te instanceof IInventory) {
+-            IInventory inv = (IInventory) te;
+-            for (int slot = 0; slot < inv.getSizeInventory(); slot++) {
+-                ItemStack stack = inv.getStackInSlot(slot);
+-                sum += sourceStrength(HazardSystem.getTotalRadsFromStack(stack))
+-                        + ContaminationField.emissionFromStack(stack);
++    private static RadiationField.ShieldSampler worldShield(final World world) {
++        return new RadiationField.ShieldSampler() {
++            @Override
++            public RadShield shieldAt(double x, double y, double z) {
++                BlockPos pos = new BlockPos(x, y, z);
++                if (!world.isBlockLoaded(pos)) {
++                    return RadShield.AIR;
++                }
++                return RadMaterials.shieldAt(world, pos);
+             }
+-        }
+-        return sum;
++        };
+     }
+ 
+     private static SigmaSampler worldSigma(final World world) {
+diff --git a/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java b/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
+index d2778612..b4103f5f 100644
+--- a/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
++++ b/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
+@@ -39,11 +39,11 @@ public class HazardTypeRadiation implements IHazardType {
+ 		if(level == 0) return;
+ 		double rate = com.hbm.handler.radiation.FieldManager.sourceStrength(level) / (4.0D * Math.PI); // rad/s at 1 m
+ 		list.add("§a[" + I18nUtil.resolveKey("trait.radioactive") + "]");
+-		list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s @ 1 m");
++		list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s");
+ 
+         if (stack.getCount() > 1) {
+             double stackRate = com.hbm.handler.radiation.FieldManager.sourceStrength(level * stack.getCount()) / (4.0D * Math.PI);
+-            list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate, 2) + " rad/s @ 1 m");
++            list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate, 2) + " rad/s");
+         }
+     }
+ 
+diff --git a/src/main/java/com/hbm/radiation/field/ContaminationField.java b/src/main/java/com/hbm/radiation/field/ContaminationField.java
+index f62a3210..6bedfbf7 100644
+--- a/src/main/java/com/hbm/radiation/field/ContaminationField.java
++++ b/src/main/java/com/hbm/radiation/field/ContaminationField.java
+@@ -11,14 +11,18 @@ import net.minecraft.world.storage.WorldSavedData;
+ import java.util.List;
+ 
+ /**
+- * Surface contamination: strongly irradiated top-layer blocks slowly become
+- * radioactive ("contaminated earth" as after Fukushima) and stay that way
+- * until decontaminated. Contamination is quantized into levels 1..8 so mined
+- * drops stack (discrete NBT level) and the emission per level is well defined.
+- * <p>
+- * Only exposed top surfaces accumulate contamination (a block with a
+- * non-solid block above it), only where the field rate exceeds
+- * {@link #THRESHOLD}, and only near players — everything else stays clean.
++ * Two-component induced radioactivity of blocks:
++ * <ul>
++ *   <li><b>fast activation</b> — all blocks (except doors) accumulate activity
++ *       proportional to the field rate and the material factor; it decays with
++ *       a ~30 min half-life ("suddenly subsides" after intense point sources
++ *       like the demon core);</li>
++ *   <li><b>slow fallout</b> — strongly irradiated top-layer surfaces accumulate
++ *       persistent contamination (levels 1..8, stackable drops, "holds for
++ *       long" near barrels and waste).</li>
++ * </ul>
++ * Both make the block an emitter in the field until they die down or are
++ * decontaminated.
+  *
+  * @author NTM Physics+
+  */
+@@ -26,21 +30,32 @@ public final class ContaminationField extends WorldSavedData {
+ 
+     public static final String KEY = "ntmContamination";
+ 
+-    /** Surface rate below which no contamination accumulates, rad/s. */
++    /** Surface rate below which no fallout accumulates, rad/s. */
+     public static final double THRESHOLD = 1.0;
+-    /** Exposure (rad·s) needed for level 1; the requirement doubles per level. */
++    /** Fallout exposure (rad·s) needed for level 1; the requirement doubles per level. */
+     public static final double LEVEL_EXPOSURE_1 = 500.0;
+-    /** Emission at 1 m for level 1, rad/s; doubles per level (L8 = 32). */
++    /** Fallout emission at 1 m for level 1, rad/s; doubles per level (L8 = 32). */
+     public static final double LEVEL_RATE_1 = 0.25;
+-    /** Exposure gained per second of irradiation above the threshold. */
++    /** Fallout exposure gained per second of irradiation above the threshold. */
+     public static final double GAIN = 0.05;
++
++    /** Fast activation gain: activity units per (rad/s) of field per second. */
++    public static final double ACT_GAIN = 0.01;
++    /** Fast activation half-life, seconds. */
++    public static final double ACT_HALFLIFE = 1800.0;
++    /** Emission at 1 m per unit of fast activity, rad/s. */
++    public static final double ACT_EMISSION = 0.02;
++    /** Cap on fast activity per block. */
++    public static final double ACT_MAX = 500.0;
++
+     /** Safety cap on tracked blocks. */
+     public static final int MAX_ENTRIES = 100_000;
+ 
+-    /** NBT key used on mined drops to carry the contamination level. */
++    /** NBT key used on mined drops to carry the fallout level. */
+     public static final String NBT_KEY = "ntmContam";
+ 
+     private final Long2DoubleOpenHashMap exposure = new Long2DoubleOpenHashMap();
++    private final Long2DoubleOpenHashMap activity = new Long2DoubleOpenHashMap();
+ 
+     public ContaminationField(String name) {
+         super(name);
+@@ -56,15 +71,19 @@ public final class ContaminationField extends WorldSavedData {
+         return data;
+     }
+ 
+-    /** Level 0..8 at the position. */
+-    public int levelAt(BlockPos pos) {
++    /** Fallout level 0..8 at the position. */
++    synchronized public int levelAt(BlockPos pos) {
+         return levelFor(exposure.get(pos.toLong()));
+     }
+ 
+-    public double exposureAt(BlockPos pos) {
++    synchronized public double exposureAt(BlockPos pos) {
+         return exposure.get(pos.toLong());
+     }
+ 
++    synchronized public double activityAt(BlockPos pos) {
++        return activity.get(pos.toLong());
++    }
++
+     public static int levelFor(double exposure) {
+         if (exposure < LEVEL_EXPOSURE_1) {
+             return exposure <= 0 ? 0 : 1;
+@@ -78,13 +97,18 @@ public final class ContaminationField extends WorldSavedData {
+         return level <= 1 ? LEVEL_EXPOSURE_1 : LEVEL_EXPOSURE_1 * (1L << (level - 1));
+     }
+ 
+-    /** Emission at 1 m for a level, rad/s (0 for clean blocks). */
++    /** Fallout emission at 1 m for a level, rad/s (0 for clean blocks). */
+     public static double emissionRate(int level) {
+         return level <= 0 ? 0.0 : LEVEL_RATE_1 * (1L << (level - 1));
+     }
+ 
+-    /** Accumulates contamination from a surface rate over a period. */
+-    public void expose(BlockPos pos, double rate, double dtSeconds) {
++    /** Fast activation decay factor for a period. */
++    public static double actDecay(double dtSeconds) {
++        return Math.pow(0.5, dtSeconds / ACT_HALFLIFE);
++    }
++
++    /** Accumulates fallout from a surface rate over a period. */
++    synchronized public void expose(BlockPos pos, double rate, double dtSeconds) {
+         if (rate <= THRESHOLD) {
+             return;
+         }
+@@ -98,31 +122,91 @@ public final class ContaminationField extends WorldSavedData {
+         markDirty();
+     }
+ 
+-    public void set(BlockPos pos, double value) {
++    /**
++     * Accumulates fast induced activation (material-dependent, decaying).
++     * Called for all non-door blocks under irradiation.
++     */
++    synchronized public void activate(BlockPos pos, double rate, double dtSeconds, double materialFactor) {
++        if (rate <= 0 || materialFactor <= 0) {
++            return;
++        }
++        long key = pos.toLong();
++        double current = activity.get(key) * actDecay(dtSeconds) + rate * ACT_GAIN * materialFactor * dtSeconds;
++        if (current < 1.0e-4) {
++            if (activity.containsKey(key)) {
++                activity.remove(key);
++                markDirty();
++            }
++            return;
++        }
++        if (current > ACT_MAX) {
++            current = ACT_MAX;
++        }
++        if (current > 0 && !activity.containsKey(key) && activity.size() >= MAX_ENTRIES) {
++            return;
++        }
++        activity.put(key, current);
++        markDirty();
++    }
++
++    /** Pure fast activation without gain (used to bake decay into inactive blocks). */
++    synchronized public void decayOnly(BlockPos pos, double dtSeconds) {
++        long key = pos.toLong();
++        double current = activity.get(key);
++        if (current <= 0) {
++            return;
++        }
++        current *= actDecay(dtSeconds);
++        if (current < 1.0e-4) {
++            activity.remove(key);
++        } else {
++            activity.put(key, current);
++        }
++        markDirty();
++    }
++
++    synchronized public void set(BlockPos pos, double value) {
+         exposure.put(pos.toLong(), value);
+         markDirty();
+     }
+ 
+-    public void clear(BlockPos pos) {
+-        if (exposure.remove(pos.toLong()) > 0) {
++    synchronized public void clear(BlockPos pos) {
++        long key = pos.toLong();
++        boolean changed = exposure.remove(key) > 0;
++        changed |= activity.remove(key) > 0;
++        if (changed) {
+             markDirty();
+         }
+     }
+ 
+-    /** Adds field sources for contaminated blocks near a point. */
+-    public void collectSources(double cx, double cy, double cz, double radiusSq, List<RadSource> out, double now) {
++    /** Emission at 1 m of a block (fallout + fast activity), rad/s. */
++    synchronized public double emissionAt(BlockPos pos) {
++        long key = pos.toLong();
++        return emissionRate(levelFor(exposure.get(key))) + ACT_EMISSION * activity.get(key);
++    }
++
++    /** Adds field sources for activated/contaminated blocks near a point. */
++    synchronized public void collectSources(double cx, double cy, double cz, double radiusSq, List<RadSource> out, double now) {
+         for (Long2DoubleOpenHashMap.Entry e : exposure.long2DoubleEntrySet()) {
+-            BlockPos pos = BlockPos.fromLong(e.getLongKey());
+-            double x = pos.getX() + 0.5, y = pos.getY() + 0.5, z = pos.getZ() + 0.5;
+-            double dx = x - cx, dy = y - cy, dz = z - cz;
+-            if (dx * dx + dy * dy + dz * dz > radiusSq) {
+-                continue;
+-            }
+-            double rate = emissionRate(levelFor(e.getDoubleValue()));
+-            if (rate > 0) {
+-                out.add(new RadSource(x, y + 0.5, z, 4.0 * Math.PI * rate, Isotope.CONSTANT, -1));
+-            }
++            addIfNear(e.getLongKey(), emissionRate(levelFor(e.getDoubleValue())), cx, cy, cz, radiusSq, out);
++        }
++        for (Long2DoubleOpenHashMap.Entry e : activity.long2DoubleEntrySet()) {
++            addIfNear(e.getLongKey(), ACT_EMISSION * e.getDoubleValue(), cx, cy, cz, radiusSq, out);
++        }
++    }
++
++    private static void addIfNear(long key, double rate, double cx, double cy, double cz,
++                                  double radiusSq, List<RadSource> out) {
++        if (rate <= 1.0e-4) {
++            return;
++        }
++        BlockPos pos = BlockPos.fromLong(key);
++        double x = pos.getX() + 0.5, y = pos.getY() + 0.5, z = pos.getZ() + 0.5;
++        double dx = x - cx, dy = y - cy, dz = z - cz;
++        if (dx * dx + dy * dy + dz * dz > radiusSq) {
++            return;
+         }
++        out.add(new RadSource(x, y + 0.5, z, 4.0 * Math.PI * rate, Isotope.CONSTANT, -1));
+     }
+ 
+     /** Emission source term of a contaminated item stack, (rad/s)·m². */
+@@ -139,25 +223,36 @@ public final class ContaminationField extends WorldSavedData {
+     }
+ 
+     @Override
+-    public void readFromNBT(NBTTagCompound nbt) {
++    synchronized public void readFromNBT(NBTTagCompound nbt) {
+         exposure.clear();
+-        int[] keyPairs = nbt.getIntArray("keys");
+-        int[] valuePairs = nbt.getIntArray("values");
++        activity.clear();
++        readPairs(nbt.getIntArray("keys"), nbt.getIntArray("values"), exposure);
++        readPairs(nbt.getIntArray("akeys"), nbt.getIntArray("avalues"), activity);
++    }
++
++    private static void readPairs(int[] keyPairs, int[] valuePairs, Long2DoubleOpenHashMap map) {
+         int n = Math.min(keyPairs.length, valuePairs.length) & ~1;
+         for (int i = 0; i < n; i += 2) {
+             long key = ((long) keyPairs[i] << 32) | (keyPairs[i + 1] & 0xFFFFFFFFL);
+             long bits = ((long) valuePairs[i] << 32) | (valuePairs[i + 1] & 0xFFFFFFFFL);
+-            exposure.put(key, Double.longBitsToDouble(bits));
++            map.put(key, Double.longBitsToDouble(bits));
+         }
+     }
+ 
+     @Override
+-    public NBTTagCompound writeToNBT(NBTTagCompound compound) {
+-        int size = exposure.size();
++    synchronized public NBTTagCompound writeToNBT(NBTTagCompound compound) {
++        writePairs(compound, "keys", "values", exposure);
++        writePairs(compound, "akeys", "avalues", activity);
++        return compound;
++    }
++
++    private static void writePairs(NBTTagCompound compound, String keyName, String valueName,
++                                   Long2DoubleOpenHashMap map) {
++        int size = map.size();
+         int[] keyPairs = new int[size * 2];
+         int[] valuePairs = new int[size * 2];
+         int i = 0;
+-        for (Long2DoubleOpenHashMap.Entry e : exposure.long2DoubleEntrySet()) {
++        for (Long2DoubleOpenHashMap.Entry e : map.long2DoubleEntrySet()) {
+             long key = e.getLongKey();
+             long bits = Double.doubleToLongBits(e.getDoubleValue());
+             keyPairs[i] = (int) (key >> 32);
+@@ -166,8 +261,7 @@ public final class ContaminationField extends WorldSavedData {
+             valuePairs[i + 1] = (int) bits;
+             i += 2;
+         }
+-        compound.setIntArray("keys", keyPairs);
+-        compound.setIntArray("values", valuePairs);
+-        return compound;
++        compound.setIntArray(keyName, keyPairs);
++        compound.setIntArray(valueName, valuePairs);
+     }
+ }
+diff --git a/src/main/java/com/hbm/radiation/field/RadMaterials.java b/src/main/java/com/hbm/radiation/field/RadMaterials.java
+index e4d6b6f3..95f7c491 100644
+--- a/src/main/java/com/hbm/radiation/field/RadMaterials.java
++++ b/src/main/java/com/hbm/radiation/field/RadMaterials.java
+@@ -1,93 +1,217 @@
+ package com.hbm.radiation.field;
+ 
+-import com.hbm.interfaces.IRadResistantBlock;
++import com.hbm.interfaces.IDoor;
+ import net.minecraft.block.Block;
++import net.minecraft.block.BlockDoor;
+ import net.minecraft.block.material.Material;
++import net.minecraft.block.properties.IProperty;
++import net.minecraft.block.state.IBlockState;
++import net.minecraft.tileentity.TileEntity;
+ import net.minecraft.util.math.BlockPos;
++import net.minecraft.world.IBlockAccess;
+ import net.minecraft.world.World;
+ 
+ /**
+- * Attenuation coefficients Σ (1/m) for the radiation field, gameplay tuned.
+- * Blocks marked as radiation resistant in HBM ({@link IRadResistantBlock}:
+- * vault doors, rad crates, special glass...) get 2-3x the sigma of their
+- * regular counterparts, so the "rad protection" tag reads as physics.
++ * Spectral shielding table for blocks. Values per meter of material:
++ * gamma attenuation (high-Z wins: lead, tungsten), fast-neutron attenuation
++ * with moderation yield (light materials stop fast neutrons by turning them
++ * into slow ones), slow-neutron absorption (boron, cadmium, lithium win) and
++ * an induced-activation factor (how strongly the material itself accumulates
++ * activity — 0 for doors by design).
++ * <p>
++ * Blocks tagged {@code IRadResistantBlock} (vault doors, rad crates...) get a
++ * x2..x3 boost over their plain analogs.
++ *
++ * @author NTM Physics+
+  */
+ public final class RadMaterials {
+ 
+-    /** Ceiling for custom values (super sources use the field cap instead). */
+     private RadMaterials() {
+     }
+ 
+-    /** Linear attenuation of the block at the given position, 1/m. */
++    /** Full spectral profile of the block at the position. */
++    public static RadShield shieldAt(IBlockAccess world, BlockPos pos) {
++        IBlockState state = world.getBlockState(pos);
++        Block block = state.getBlock();
++
++        // open doors and gates are holes in the wall
++        if (isDoor(block)) {
++            if (isDoorOpen(world, state, pos)) {
++                return RadShield.HOLE;
++            }
++            return baseShield(block).withoutActivation();
++        }
++
++        RadShield base = baseShield(block);
++        return block instanceof IRadResistantBlock ? base.boosted(2.5) : base;
++    }
++
++    /** Gamma-only sigma, kept for old callers. */
+     public static double sigmaAt(World world, BlockPos pos) {
+-        Block block = world.getBlockState(pos).getBlock();
+-        return sigmaOf(block);
++        return shieldAt(world, pos).sigmaGamma;
++    }
++
++    private static boolean isDoor(Block block) {
++        return block instanceof BlockDoor
++                || block instanceof com.hbm.blocks.generic.BlockDoorGeneric;
++    }
++
++    private static boolean isDoorOpen(IBlockAccess world, IBlockState state, BlockPos pos) {
++        Boolean open = doorOpenValue(state);
++        if (open != null) {
++            return open;
++        }
++        if (world instanceof World) {
++            TileEntity te = ((World) world).getTileEntity(pos);
++            if (te instanceof IDoor) {
++                return ((IDoor) te).getState() != IDoor.DoorState.CLOSED;
++            }
++        }
++        return false; // unknown state: treat as closed (shields)
+     }
+ 
+-    /** Linear attenuation of a block type, 1/m. */
+-    public static double sigmaOf(Block block) {
++    private static Boolean doorOpenValue(IBlockState state) {
++        for (IProperty<?> prop : state.getPropertyKeys()) {
++            if ("open".equals(prop.getName()) && prop.getValueClass() == Boolean.class) {
++                @SuppressWarnings("unchecked")
++                IProperty<Boolean> boolProp = (IProperty<Boolean>) prop;
++                return state.getValue(boolProp);
++            }
++        }
++        return null;
++    }
++
++    @SuppressWarnings("unchecked")
++    private static RadShield baseShield(Block block) {
+         String name = block.getRegistryName() != null
+                 ? block.getRegistryName().getPath().toLowerCase(java.util.Locale.ROOT)
+                 : "";
+-        boolean resistant = block instanceof IRadResistantBlock;
+ 
++        // --- special neutron materials -----------------------------------
++        if (name.contains("boron")) {
++            return new RadShield(0.8, 1.2, 9.0, 0.15, 0.5);
++        }
++        if (name.contains("cadmium") || name.contains("cdalloy")) {
++            return new RadShield(1.6, 1.0, 8.0, 0.15, 0.6);
++        }
++        if (name.contains("lithium")) {
++            return new RadShield(0.5, 1.5, 5.0, 0.30, 0.4);
++        }
++        if (name.contains("beryllium")) {
++            return new RadShield(0.5, 2.2, 1.5, 0.85, 0.4);
++        }
++
++        // --- heavy gamma shields -----------------------------------------
+         if (name.contains("lead")) {
+-            return resistant ? 10.0 : 5.0;
++            return new RadShield(5.0, 0.5, 0.6, 0.35, 0.7);
++        }
++        if (name.contains("tungsten") || name.contains("wolfram")) {
++            return new RadShield(3.5, 1.0, 1.2, 0.40, 0.8);
++        }
++        if (name.contains("bismuth")) {
++            return new RadShield(3.0, 0.5, 0.4, 0.35, 0.7);
+         }
++        if (name.contains("osmiridium") || name.contains("iridium") || name.contains("platinum")) {
++            return new RadShield(3.2, 0.7, 0.8, 0.35, 0.8);
++        }
++        if (name.contains("gold") || name.contains("silver")) {
++            return new RadShield(2.3, 0.8, 0.8, 0.40, 0.9);
++        }
++
++        // --- structural ---------------------------------------------------
+         if (name.contains("armo") && name.contains("concrete")) {
+-            return resistant ? 5.0 : 2.5;
++            return new RadShield(2.5, 2.8, 1.8, 0.85, 1.2);
++        }
++        if (name.contains("asbestos")) {
++            return new RadShield(0.8, 1.2, 0.8, 0.80, 0.7);
+         }
+         if (name.contains("concrete")) {
+-            return resistant ? 3.5 : 1.5;
++            return new RadShield(1.5, 2.2, 1.5, 0.85, 1.0);
+         }
+         if (name.contains("graphite")) {
+-            return 1.2;
++            return new RadShield(0.6, 2.5, 0.5, 0.95, 0.5);
+         }
+-        if (name.contains("insul")) {
+-            return 0.4;
++        if (name.contains("tcalloy")) {
++            return new RadShield(3.0, 1.0, 1.2, 0.40, 0.8);
++        }
++        if (name.contains("titanium")) {
++            return new RadShield(1.2, 0.9, 0.7, 0.50, 0.9);
++        }
++        if (name.contains("cobalt")) {
++            return new RadShield(1.4, 0.9, 0.8, 0.45, 0.9);
++        }
++        if (name.contains("zirconium")) {
++            return new RadShield(1.2, 0.35, 0.15, 0.70, 0.6);
+         }
+         if (name.contains("copper")) {
+-            return 2.0;
++            return new RadShield(2.0, 1.0, 1.0, 0.50, 1.0);
+         }
+         if (name.contains("steel") || name.contains("iron") || name.contains("machine")
+-                || name.contains("vault") || name.contains("blast") || name.contains("silo")) {
+-            return resistant ? 6.0 : 2.0;
++                || name.contains("vault") || name.contains("blast") || name.contains("silo")
++                || name.contains("alloy")) {
++            return new RadShield(2.0, 1.2, 1.2, 0.50, 1.0);
++        }
++        if (name.contains("crate")) {
++            return new RadShield(0.8, 2.0, 1.6, 0.60, 0.8);
++        }
++        if (name.contains("aluminium") || name.contains("aluminum")) {
++            return new RadShield(0.9, 0.9, 0.5, 0.60, 0.6);
+         }
+         if (name.contains("obsidian") || name.contains("bedrock")) {
+-            return 2.0;
++            return new RadShield(2.0, 1.2, 1.2, 0.60, 0.8);
+         }
+         if (name.contains("brick")) {
+-            return resistant ? 2.5 : 1.0;
++            return new RadShield(1.0, 1.3, 1.0, 0.85, 0.8);
++        }
++        if (name.contains("insul")) {
++            return new RadShield(0.4, 1.0, 0.6, 0.90, 0.1);
++        }
++        if (name.contains("polymer") || name.contains("plastic")) {
++            return new RadShield(0.3, 3.2, 2.0, 0.95, 0.3);
++        }
++        if (name.contains("rubber") || name.contains("wax")) {
++            return new RadShield(0.3, 3.0, 1.8, 0.95, 0.3);
++        }
++        if (name.contains("sulfur")) {
++            return new RadShield(0.5, 0.8, 0.5, 0.85, 0.3);
+         }
+         if (name.contains("glass")) {
+-            return resistant ? 2.5 : 1.0;
++            return new RadShield(1.0, 1.2, 1.0, 0.85, 0.5);
+         }
+         if (name.contains("wool")) {
+-            return 0.35;
++            return new RadShield(0.35, 1.2, 0.8, 0.90, 0.2);
++        }
++        if (name.contains("corium") || name.contains("slag") || name.contains("trinitite")) {
++            return new RadShield(1.0, 1.0, 0.8, 0.80, 0.5);
+         }
+ 
+         Material m = block.getDefaultState().getMaterial();
+         if (m == Material.LAVA || m == Material.WATER) {
+-            return 1.2;
++            return new RadShield(0.5, 3.0, 2.5, 0.95, 0.3);
+         }
+         if (m == Material.AIR || m == Material.FIRE) {
+-            return 0.0;
++            return RadShield.AIR;
+         }
+         if (m == Material.WOOD || m == Material.PLANTS || m == Material.LEAVES || m == Material.VINE) {
+-            return resistant ? 5.0 : 0.5;
++            return new RadShield(0.4, 2.0, 1.2, 0.90, 0.4);
+         }
+         if (m == Material.CLOTH) {
+-            return 0.35;
++            return new RadShield(0.35, 1.2, 0.8, 0.90, 0.2);
+         }
+         if (m == Material.GLASS) {
+-            return resistant ? 2.5 : 1.0;
++            return new RadShield(1.0, 1.2, 1.0, 0.85, 0.5);
+         }
+         if (m == Material.SAND) {
+-            return 0.6;
++            return new RadShield(0.6, 1.0, 0.6, 0.85, 0.7);
+         }
+         if (m == Material.GROUND || m == Material.GRASS || m == Material.SNOW) {
+-            return 0.6;
++            return new RadShield(0.6, 1.0, 0.6, 0.85, 0.8);
+         }
+-        return resistant ? 4.0 : 1.2;
++        return new RadShield(1.2, 1.2, 1.0, 0.85, 0.6);
++    }
++
++    /** Material the shield was built for — used by tests and debug output. */
++    public static String describe(Block block) {
++        return block.getRegistryName() != null ? block.getRegistryName().getPath() : "?";
+     }
+ }
+diff --git a/src/main/java/com/hbm/radiation/field/RadShield.java b/src/main/java/com/hbm/radiation/field/RadShield.java
+new file mode 100644
+index 00000000..a2a80126
+--- /dev/null
++++ b/src/main/java/com/hbm/radiation/field/RadShield.java
+@@ -0,0 +1,53 @@
++package com.hbm.radiation.field;
++
++/**
++ * Spectral shielding profile of one block: how much of each component a meter
++ * of it removes, how many of the stopped fast neutrons reappear as slow ones
++ * (moderation yield) and how well the material itself accumulates induced
++ * activity under irradiation (0 for doors — they never activate).
++ *
++ * @author NTM Physics+
++ */
++public final class RadShield {
++
++    /** Gamma attenuation per meter, 1/m. */
++    public final double sigmaGamma;
++    /** Fast neutron attenuation per meter (absorption + moderation), 1/m. */
++    public final double sigmaFast;
++    /** Slow neutron attenuation per meter (absorption), 1/m. */
++    public final double sigmaSlow;
++    /** Share of stopped fast neutrons re-emitted as slow ones, 0..1. */
++    public final double modYield;
++    /** Induced-activation factor: how well the material accumulates activity, 0..1+. */
++    public final double accumulate;
++
++    public RadShield(double sigmaGamma, double sigmaFast, double sigmaSlow,
++                     double modYield, double accumulate) {
++        this.sigmaGamma = sigmaGamma;
++        this.sigmaFast = sigmaFast;
++        this.sigmaSlow = sigmaSlow;
++        this.modYield = modYield;
++        this.accumulate = accumulate;
++    }
++
++    public static final RadShield AIR =
++            new RadShield(0.0, 0.0, 0.0, 0.0, 0.0);
++    /** Open door / pass-through: no interaction at all. */
++    public static final RadShield HOLE =
++            new RadShield(0.0, 0.0, 0.0, 0.0, 0.0);
++
++    /** Material shield, no activation (doors). */
++    public RadShield withoutActivation() {
++        return new RadShield(sigmaGamma, sigmaFast, sigmaSlow, modYield, 0.0);
++    }
++
++    /** Rad-resistant variant: uniformly stronger shielding (x2..x3 rule). */
++    public RadShield boosted(double factor) {
++        return new RadShield(sigmaGamma * factor, sigmaFast * factor,
++                sigmaSlow * factor, modYield, accumulate);
++    }
++
++    public boolean isEmpty() {
++        return sigmaGamma <= 0 && sigmaFast <= 0 && sigmaSlow <= 0;
++    }
++}
+diff --git a/src/main/java/com/hbm/radiation/field/RadSource.java b/src/main/java/com/hbm/radiation/field/RadSource.java
+index c0cc09a9..4ce55193 100644
+--- a/src/main/java/com/hbm/radiation/field/RadSource.java
++++ b/src/main/java/com/hbm/radiation/field/RadSource.java
+@@ -1,14 +1,22 @@
+ package com.hbm.radiation.field;
+ 
+ /**
+- * One point emitter of ionizing radiation.
++ * One point emitter of ionizing radiation with a spectral mix: how the total
++ * source term splits between gamma, fast neutrons and slow neutrons.
+  * <p>
+  * {@code strength} is the source term S₀ in (rad/s)·m²: the dose rate at
+  * distance r in vacuum is {@code S·decay / (4π·r²)}. {@code bornSeconds < 0}
+  * marks a source with unknown age (placed blocks) which never decays in game.
++ *
++ * @author NTM Physics+
+  */
+ public final class RadSource {
+ 
++    /** Default mix for hazard-registry emitters: mostly gamma. */
++    public static final double[] MIX_DEFAULT = {0.85, 0.12, 0.03};
++    /** Mix for neutron-rich emitters (Be-sources, demon core, reactors). */
++    public static final double[] MIX_NEUTRON = {0.40, 0.50, 0.10};
++
+     public final double x;
+     public final double y;
+     public final double z;
+@@ -17,14 +25,33 @@ public final class RadSource {
+     public final Isotope isotope;
+     /** World time (seconds) when the source appeared, or negative if unknown. */
+     public final double bornSeconds;
++    /** Spectral split, sums to 1: gamma / fast neutrons / slow neutrons. */
++    public final double mixGamma;
++    public final double mixFast;
++    public final double mixSlow;
+ 
+     public RadSource(double x, double y, double z, double strength, Isotope isotope, double bornSeconds) {
++        this(x, y, z, strength, isotope, bornSeconds, MIX_DEFAULT);
++    }
++
++    public RadSource(double x, double y, double z, double strength, Isotope isotope,
++                     double bornSeconds, double[] mix) {
+         this.x = x;
+         this.y = y;
+         this.z = z;
+         this.strength = strength;
+         this.isotope = isotope == null ? Isotope.CONSTANT : isotope;
+         this.bornSeconds = bornSeconds;
++        double g = mix != null && mix.length == 3 ? mix[0] : MIX_DEFAULT[0];
++        double f = mix != null && mix.length == 3 ? mix[1] : MIX_DEFAULT[1];
++        double s = mix != null && mix.length == 3 ? mix[2] : MIX_DEFAULT[2];
++        double sum = g + f + s;
++        if (sum <= 0) {
++            g = 1; f = 0; s = 0; sum = 1;
++        }
++        this.mixGamma = g / sum;
++        this.mixFast = f / sum;
++        this.mixSlow = s / sum;
+     }
+ 
+     /** Current source term, (rad/s)·m². */
+diff --git a/src/main/java/com/hbm/radiation/field/RadiationField.java b/src/main/java/com/hbm/radiation/field/RadiationField.java
+index 20a2a92c..61cc0bdc 100644
+--- a/src/main/java/com/hbm/radiation/field/RadiationField.java
++++ b/src/main/java/com/hbm/radiation/field/RadiationField.java
+@@ -3,20 +3,24 @@ package com.hbm.radiation.field;
+ import java.util.Collection;
+ 
+ /**
+- * Dose-rate field as a superposition of point sources with material
+- * attenuation: {@code rate(p) = Σ_i S_i(t)·exp(-∫Σ dl) / (4π·r²)}.
++ * Dose-rate field as a superposition of point sources with spectral material
++ * transport. Three components travel along each line of sight:
++ * gamma, fast neutrons and slow neutrons. Fast neutrons hitting moderating
++ * materials turn into slow ones (moderation yield), slow neutrons get
++ * absorbed by boron-like materials — the full moderation chain.
+  * <p>
+  * Rays are marched through the material grid at {@link #STEP} m resolution
+  * (midpoint rule), so shielding is the physical line integral through the
+- * blocks between source and sample point. No per-block simulation, smooth
+- * analytic gradients everywhere.
++ * blocks between source and sample point.
++ *
++ * @author NTM Physics+
+  */
+ public final class RadiationField {
+ 
+     /** Ray march step, m (matches the engine cell size). */
+     public static final double STEP = 0.5;
+     /** Sources beyond this range contribute nothing, m. */
+-    public static final double MAX_RANGE = 48.0;
++    public static final double MAX_RANGE = 64.0;
+     /** Distance floor for the inverse-square law (source core size), m. */
+     public static final double MIN_R = 1.0;
+     /** Rays ignore material within this radius of the source center, m. */
+@@ -27,55 +31,80 @@ public final class RadiationField {
+     private RadiationField() {
+     }
+ 
+-    /** Total dose rate at a point, rad/s. */
+-    public static double doseRateAt(double px, double py, double pz,
+-                                    Collection<RadSource> sources, SigmaSampler sigma, double nowSeconds) {
+-        double rate = 0.0;
++    /** Sample point material access. */
++    public interface ShieldSampler {
++        RadShield shieldAt(double x, double y, double z);
++    }
++
++    /** Spectral dose rates at a point (absorbed, rad/s per component). */
++    public static Spectrum spectrumAt(double px, double py, double pz,
++                                      Collection<RadSource> sources, ShieldSampler shields, double nowSeconds) {
++        double gamma = 0.0, fast = 0.0, slow = 0.0;
+         for (RadSource s : sources) {
+-            rate += contribution(s, px, py, pz, sigma, nowSeconds);
++            double sNow = s.strengthAt(nowSeconds);
++            if (sNow <= 0.0) {
++                continue;
++            }
++            double dx = px - s.x, dy = py - s.y, dz = pz - s.z;
++            double r = Math.sqrt(dx * dx + dy * dy + dz * dz);
++            if (r > MAX_RANGE) {
++                continue;
++            }
++            double rEff = Math.max(r, MIN_R);
++            double scale = sNow / (FOUR_PI * rEff * rEff);
++
++            double g = s.mixGamma * scale;
++            double f = s.mixFast * scale;
++            double sl = s.mixSlow * scale;
++
++            // march the ray: gamma absorbed, fast neutrons moderated into slow
++            double dist = r - SOURCE_CLEARANCE;
++            if (dist > STEP) {
++                int steps = (int) Math.ceil(dist / STEP);
++                double ds = dist / steps;
++                double ux = dx / r, uy = dy / r, uz = dz / r;
++                for (int i = 0; i < steps; i++) {
++                    double t = SOURCE_CLEARANCE + (i + 0.5) * ds;
++                    RadShield sh = shields.shieldAt(s.x + ux * t, s.y + uy * t, s.z + uz * t);
++                    if (sh == null || sh.isEmpty()) {
++                        continue;
++                    }
++                    g *= Math.exp(-sh.sigmaGamma * ds);
++                    double fAtten = Math.exp(-sh.sigmaFast * ds);
++                    double produced = f * (1.0 - fAtten) * sh.modYield;
++                    f *= fAtten;
++                    // neutrons born mid-step still face half a step of absorption
++                    sl = sl * Math.exp(-sh.sigmaSlow * ds)
++                            + produced * Math.exp(-sh.sigmaSlow * ds * 0.5);
++                }
++            }
++            gamma += g;
++            fast += f;
++            slow += sl;
+         }
+-        return rate;
++        return new Spectrum(gamma, fast, slow);
+     }
+ 
+-    /** Dose rate contribution of one source at a point, rad/s. */
+-    public static double contribution(RadSource s, double px, double py, double pz,
+-                                      SigmaSampler sigma, double nowSeconds) {
+-        double dx = px - s.x, dy = py - s.y, dz = pz - s.z;
+-        double r = Math.sqrt(dx * dx + dy * dy + dz * dz);
+-        if (r > MAX_RANGE) {
+-            return 0.0;
+-        }
+-        double sNow = s.strengthAt(nowSeconds);
+-        if (sNow <= 0.0) {
+-            return 0.0;
+-        }
+-        double rEff = Math.max(r, MIN_R);
+-        double tau = opticalDepth(s.x, s.y, s.z, px, py, pz, sigma);
+-        return sNow * Math.exp(-tau) / (FOUR_PI * rEff * rEff);
++    /** Plain absorbed reading at a point, rad/s (geiger total). */
++    public static double doseRateAt(double px, double py, double pz,
++                                    Collection<RadSource> sources, SigmaSampler sigma, double nowSeconds) {
++        return doseRateAt(px, py, pz, sources, shieldOf(sigma), nowSeconds);
+     }
+ 
+-    /**
+-     * Optical depth ∫Σ dl between two points (midpoint rule, samples closer
+-     * than {@link #SOURCE_CLEARANCE} to the source are skipped).
+-     */
+-    public static double opticalDepth(double x1, double y1, double z1,
+-                                      double x2, double y2, double z2, SigmaSampler sigma) {
+-        double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
+-        double r = Math.sqrt(dx * dx + dy * dy + dz * dz);
+-        if (r < STEP) {
+-            return 0.0;
+-        }
+-        int steps = (int) Math.ceil(r / STEP);
+-        double ds = r / steps;
+-        double ux = dx / r, uy = dy / r, uz = dz / r;
+-        double tau = 0.0;
+-        for (int i = 0; i < steps; i++) {
+-            double t = (i + 0.5) * ds;
+-            if (t < SOURCE_CLEARANCE) {
+-                continue;
++    /** Plain absorbed reading at a point, rad/s (geiger total). */
++    public static double doseRateAt(double px, double py, double pz,
++                                    Collection<RadSource> sources, ShieldSampler shields, double nowSeconds) {
++        return spectrumAt(px, py, pz, sources, shields, nowSeconds).total();
++    }
++
++    /** Adapter for legacy single-channel samplers (gamma only). */
++    public static ShieldSampler shieldOf(final SigmaSampler sigma) {
++        return new ShieldSampler() {
++            @Override
++            public RadShield shieldAt(double x, double y, double z) {
++                double s = sigma.sigma(x, y, z);
++                return s <= 0 ? RadShield.AIR : new RadShield(s, s, s, 0.5, 0.5);
+             }
+-            tau += sigma.sigma(x1 + ux * t, y1 + uy * t, z1 + uz * t) * ds;
+-        }
+-        return tau;
++        };
+     }
+ }
+diff --git a/src/main/java/com/hbm/radiation/field/Spectrum.java b/src/main/java/com/hbm/radiation/field/Spectrum.java
+new file mode 100644
+index 00000000..191948ba
+--- /dev/null
++++ b/src/main/java/com/hbm/radiation/field/Spectrum.java
+@@ -0,0 +1,49 @@
++package com.hbm.radiation.field;
++
++/**
++ * Radiation field split into three spectral components, each attenuated
++ * independently along the line of sight:
++ * <ul>
++ *   <li>{@code gamma} — gamma quanta, cut by dense/high-Z materials (lead),</li>
++ *   <li>{@code fast} — fast neutrons, moderated (turned into slow ones) by
++ *       light materials (water, concrete, graphite, plastics),</li>
++ *   <li>{@code slow} — thermal neutrons, absorbed by boron, cadmium, lithium.</li>
++ * </ul>
++ * Values are absorbed dose rates in rad/s at the point. The biological dose
++ * weights each spectrum differently (quality factors): a neutron-rich field is
++ * far more dangerous per rad/s than a gamma one.
++ *
++ * @author NTM Physics+
++ */
++public final class Spectrum {
++
++    /** Biological weight (quality factor) per spectrum. */
++    public static final double W_GAMMA = 1.0;
++    public static final double W_SLOW = 3.0;
++    public static final double W_FAST = 7.0;
++
++    /** Gamma dose rate at the point, rad/s. */
++    public final double gamma;
++    /** Fast neutron dose rate at the point, rad/s. */
++    public final double fast;
++    /** Slow (thermal) neutron dose rate at the point, rad/s. */
++    public final double slow;
++
++    public Spectrum(double gamma, double fast, double slow) {
++        this.gamma = gamma;
++        this.fast = fast;
++        this.slow = slow;
++    }
++
++    public static final Spectrum ZERO = new Spectrum(0, 0, 0);
++
++    /** Plain absorbed reading, rad/s — what the geiger counter shows as total. */
++    public double total() {
++        return gamma + fast + slow;
++    }
++
++    /** Quality-factor weighted rate — what actually doses living things, rad/s. */
++    public double weighted() {
++        return gamma * W_GAMMA + fast * W_FAST + slow * W_SLOW;
++    }
++}
+diff --git a/src/main/java/com/hbm/util/ContaminationUtil.java b/src/main/java/com/hbm/util/ContaminationUtil.java
+index af905eb5..9a7937ae 100644
+--- a/src/main/java/com/hbm/util/ContaminationUtil.java
++++ b/src/main/java/com/hbm/util/ContaminationUtil.java
+@@ -94,68 +94,79 @@ public class ContaminationUtil {
+     }
+ 
+ 	public static void printGeigerData(EntityPlayer player) {
+-        double rawRadMod = ContaminationUtil.calculateRadiationMod(player);
++        net.minecraft.util.math.RayTraceResult hit = player.rayTrace(8.0D, 1.0F);
++
++        String title = "===== ☢ ";
++        player.sendMessage(new net.minecraft.util.text.TextComponentString(title)
++                .appendSibling(new net.minecraft.util.text.TextComponentTranslation("geiger.title"))
++                .appendSibling(new net.minecraft.util.text.TextComponentString(" ☢ ====="))
++                .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.GOLD)));
++
++        if (hit != null && hit.entityHit != null && player.isSneaking()) {
++            // shift-aim at a living entity: its spectral rates
++            com.hbm.radiation.field.Spectrum spec = com.hbm.handler.radiation.FieldManager.spectrumAt(
++                    player.world, hit.entityHit.posX, hit.entityHit.posY + 1.0D, hit.entityHit.posZ);
++            sendSpectrumLines(player, spec);
++        } else if (hit != null && hit.typeOfHit == net.minecraft.util.math.RayTraceResult.Type.BLOCK
++                && player.isSneaking()) {
++            // shift-aim at a block: its three shielding parameters
++            com.hbm.radiation.field.RadShield sh =
++                    com.hbm.radiation.field.RadMaterials.shieldAt(player.world, hit.getBlockPos());
++            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.fastNeutrons")
++                    .appendSibling(new net.minecraft.util.text.TextComponentString(String.format(java.util.Locale.ROOT, " Σ=%.2f/m", sh.sigmaFast)))
++                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.slowNeutrons")
++                    .appendSibling(new net.minecraft.util.text.TextComponentString(String.format(java.util.Locale.ROOT, " Σ=%.2f/m", sh.sigmaSlow)))
++                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.gamma")
++                    .appendSibling(new net.minecraft.util.text.TextComponentString(String.format(java.util.Locale.ROOT, " Σ=%.2f/m", sh.sigmaGamma)))
++                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++        } else {
++            // default: spectral rates at the player's position
++            com.hbm.radiation.field.Spectrum spec = com.hbm.handler.radiation.FieldManager.spectrumAt(
++                    player.world, player.posX, player.posY + 1.0D, player.posZ);
++            sendSpectrumLines(player, spec);
++        }
++
+         double eRad = HbmLivingProps.getRadiation(player);
+-        double rads = ChunkRadiationManager.proxy.getRadiation(player.world, player.getPosition());
+-        double env = getPlayerRads(player);
++        double rawRadMod = ContaminationUtil.calculateRadiationMod(player);
+         double res = (1.0 - rawRadMod) * 100.0;
+         double resKoeff = HazmatRegistry.getResistance(player) * 100.0;
+-        double rec = env * rawRadMod;
+-        double ar;
+-        String eRadS, radsS, envS, recS, resS, resKoeffS;
+-        ar = Math.abs(eRad);
+-        eRadS = (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-3)) ? String.format("%.3e", eRad) : String.format("%.3f", eRad);
+-        ar = Math.abs(rads);
+-        radsS = (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-3)) ? String.format("%.3e", rads) : String.format("%.3f", rads);
+-        ar = Math.abs(env);
+-        envS = (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-3)) ? String.format("%.3e", env) : String.format("%.3f", env);
+-        ar = Math.abs(rec);
+-        recS = (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-3)) ? String.format("%.3e", rec) : String.format("%.3f", rec);
+-        ar = Math.abs(res);
+-        resS = (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-6)) ? String.format("%.6e", res) : String.format("%.6f", res);
+-        ar = Math.abs(resKoeff);
+-        resKoeffS = (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-2)) ? String.format("%.2e", resKoeff) : String.format("%.2f", resKoeff);
+-
+-        String chunkPrefix = getPreffixFromRad(rads);
+-        String envPrefix = getPreffixFromRad(env);
+-        String recPrefix = getPreffixFromRad(rec);
+-        String radPrefix = "";
+-        String resPrefix = "" + TextFormatting.WHITE;
+-
+-        if (eRad < 200) radPrefix += TextFormatting.GREEN;
+-        else if (eRad < 400) radPrefix += TextFormatting.YELLOW;
+-        else if (eRad < 600) radPrefix += TextFormatting.GOLD;
+-        else if (eRad < 800) radPrefix += TextFormatting.RED;
+-        else if (eRad < 1000) radPrefix += TextFormatting.DARK_RED;
+-        else radPrefix += TextFormatting.DARK_GRAY;
+-        if (resKoeff > 0) resPrefix += TextFormatting.GREEN;
+-
+-        //localization and server-side restrictions have turned this into a painful mess
+-        //a *functioning* painful mess, nonetheless
+-        //@formatter:off
+-        player.sendMessage(new TextComponentString("===== ☢ ")
+-                .appendSibling(new TextComponentTranslation("geiger.title"))
+-                .appendSibling(new TextComponentString(" ☢ ====="))
+-                .setStyle(new Style().setColor(TextFormatting.GOLD)));
+-        player.sendMessage(new TextComponentTranslation("geiger.chunkRad")
+-                .appendSibling(new TextComponentString(" " + chunkPrefix + radsS + " RAD/s"))
+-                .setStyle(new Style().setColor(TextFormatting.YELLOW)));
+-        player.sendMessage(new TextComponentTranslation("geiger.envRad")
+-                .appendSibling(new TextComponentString(" " + envPrefix + envS + " RAD/s"))
+-                .setStyle(new Style().setColor(TextFormatting.YELLOW)));
+-        player.sendMessage(new TextComponentTranslation("geiger.recievedRad")
+-                .appendSibling(new TextComponentString(" " + recPrefix + recS + " RAD/s"))
+-                .setStyle(new Style().setColor(TextFormatting.YELLOW)));
+-        player.sendMessage(new TextComponentTranslation("geiger.playerRad")
+-                .appendSibling(new TextComponentString(" " + radPrefix + eRadS + " RAD"))
+-                .setStyle(new Style().setColor(TextFormatting.YELLOW)));
+-        player.sendMessage(new TextComponentTranslation("geiger.playerRes")
+-                .appendSibling(new TextComponentString(" " + resPrefix + resS + "% (" + resKoeffS + ")"))
+-                .setStyle(new Style().setColor(TextFormatting.YELLOW)));
+-        //@formatter:on
++
++        String eRadS = fmtRad(eRad);
++        String resS = String.format(java.util.Locale.ROOT, "%.6f", res);
++        String resKoeffS = String.format(java.util.Locale.ROOT, "%.2f", resKoeff);
++        String resPrefix = "" + net.minecraft.util.text.TextFormatting.WHITE;
++        if (resKoeff > 0) resPrefix += net.minecraft.util.text.TextFormatting.GREEN;
++
++        player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.totalDose")
++                .appendSibling(new net.minecraft.util.text.TextComponentString(" " + eRadS + " RAD"))
++                .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++        player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.playerRes")
++                .appendSibling(new net.minecraft.util.text.TextComponentString(" " + resPrefix + resS + "% (" + resKoeffS + ")"))
++                .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++    }
++
++    private static void sendSpectrumLines(EntityPlayer player, com.hbm.radiation.field.Spectrum spec) {
++        player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.fastNeutrons")
++                .appendSibling(new net.minecraft.util.text.TextComponentString(" " + fmtRad(spec.fast) + " RAD/s"))
++                .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++        player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.slowNeutrons")
++                .appendSibling(new net.minecraft.util.text.TextComponentString(" " + fmtRad(spec.slow) + " RAD/s"))
++                .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++        player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.gamma")
++                .appendSibling(new net.minecraft.util.text.TextComponentString(" " + fmtRad(spec.gamma) + " RAD/s"))
++                .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++    }
++
++    private static String fmtRad(double v) {
++        double ar = Math.abs(v);
++        return (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-3))
++                ? String.format(java.util.Locale.ROOT, "%.3e", v)
++                : String.format(java.util.Locale.ROOT, "%.3f", v);
+     }
+ 
+-	public static void printDosimeterData(EntityPlayer player) {
++    public static void printDosimeterData(EntityPlayer player) {
+ 
+ 		double rads = ContaminationUtil.getActualPlayerRads(player);
+ 		boolean limit = false;
+@@ -269,11 +280,11 @@ public class ContaminationUtil {
+         if (activationRads > 0) {
+             list.add("§a[" + I18nUtil.resolveKey("trait.radioactive") + "]");
+             double rate = com.hbm.handler.radiation.FieldManager.sourceStrength(activationRads / stack.getCount()) / (4.0D * Math.PI);
+-            list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s @ 1 m");
++            list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s");
+ 
+             if (stack.getCount() > 1) {
+                 double stackRate = com.hbm.handler.radiation.FieldManager.sourceStrength(activationRads) / (4.0D * Math.PI);
+-                list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate, 2) + " rad/s @ 1 m");
++                list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate, 2) + " rad/s");
+             }
+         }
+ 
+@@ -281,7 +292,7 @@ public class ContaminationUtil {
+             int level = Math.max(1, Math.min(8, stack.getTagCompound().getInteger(com.hbm.radiation.field.ContaminationField.NBT_KEY)));
+             double rate = com.hbm.radiation.field.ContaminationField.emissionRate(level);
+             list.add("§a[" + I18nUtil.resolveKey("trait.radioactive") + " §c" + level + "§a]");
+-            list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s @ 1 m");
++            list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s");
+         }
+ 	}
+ 
+diff --git a/src/main/resources/assets/hbm/lang/de_de.lang b/src/main/resources/assets/hbm/lang/de_de.lang
+index 05e1ca6c..dacc148b 100644
+--- a/src/main/resources/assets/hbm/lang/de_de.lang
++++ b/src/main/resources/assets/hbm/lang/de_de.lang
+@@ -5259,3 +5259,7 @@ tile.crane_unboxer.name=Förderbandunboxer
+ tile.ore_tektite_osmiridium.name=Osmiridium-infundierter Tektit
+ tile.tektite.name=Tektit
+ trait.mkuinfected=Infiziert
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:
+diff --git a/src/main/resources/assets/hbm/lang/en_us.lang b/src/main/resources/assets/hbm/lang/en_us.lang
+index bf175094..4cbc7485 100644
+--- a/src/main/resources/assets/hbm/lang/en_us.lang
++++ b/src/main/resources/assets/hbm/lang/en_us.lang
+@@ -8611,3 +8611,7 @@ weapon.elecGun.glass_cannon.uv=Ultraviolet Light
+ weapon.elecGun.glass_cannon.visible=Visible Light
+ weapon.elecGun.glass_cannon.xray=X-rays
+ weapon.elecGun.modeChange=Firing Mode Changed to:
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:
+diff --git a/src/main/resources/assets/hbm/lang/fr_fr.lang b/src/main/resources/assets/hbm/lang/fr_fr.lang
+index e4752efe..026c43c8 100644
+--- a/src/main/resources/assets/hbm/lang/fr_fr.lang
++++ b/src/main/resources/assets/hbm/lang/fr_fr.lang
+@@ -5115,3 +5115,7 @@ tile.crane_unboxer.name=Déballeur de convoyeur
+ tile.ore_tektite_osmiridium.name=Tektite infusée d'osmiridium
+ tile.tektite.name=Tectite
+ trait.mkuinfected=Infecté
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:
+diff --git a/src/main/resources/assets/hbm/lang/it_it.lang b/src/main/resources/assets/hbm/lang/it_it.lang
+index 3c90899f..8dd36b43 100644
+--- a/src/main/resources/assets/hbm/lang/it_it.lang
++++ b/src/main/resources/assets/hbm/lang/it_it.lang
+@@ -5021,3 +5021,7 @@ tile.crane_unboxer.name=Unboxer trasportatore
+ tile.ore_tektite_osmiridium.name=Tektite infusa con osmiridio
+ tile.tektite.name=Tektite
+ trait.mkuinfected=Infetto
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:
+diff --git a/src/main/resources/assets/hbm/lang/ja_jp.lang b/src/main/resources/assets/hbm/lang/ja_jp.lang
+index 08e4e312..c79ff7f7 100644
+--- a/src/main/resources/assets/hbm/lang/ja_jp.lang
++++ b/src/main/resources/assets/hbm/lang/ja_jp.lang
+@@ -8025,3 +8025,7 @@ weapon.elecGun.glass_cannon.visible=可視光線
+ weapon.elecGun.glass_cannon.xray=X線
+ weapon.elecGun.modeChange=リンアタック
+ 
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:
+diff --git a/src/main/resources/assets/hbm/lang/pl_pl.lang b/src/main/resources/assets/hbm/lang/pl_pl.lang
+index 4f55742a..e3283101 100644
+--- a/src/main/resources/assets/hbm/lang/pl_pl.lang
++++ b/src/main/resources/assets/hbm/lang/pl_pl.lang
+@@ -5059,3 +5059,7 @@ tile.crane_unboxer.name=Przenośnik Unboxer
+ tile.ore_tektite_osmiridium.name=Tektyt nasycony osmirydem
+ tile.tektite.name=Tektyt
+ trait.mkuinfected=Zainfekowany
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:
+diff --git a/src/main/resources/assets/hbm/lang/ru_ru.lang b/src/main/resources/assets/hbm/lang/ru_ru.lang
+index a0775bde..3d687d67 100644
+--- a/src/main/resources/assets/hbm/lang/ru_ru.lang
++++ b/src/main/resources/assets/hbm/lang/ru_ru.lang
+@@ -8604,3 +8604,7 @@ weapon.elecGun.glass_cannon.uv=Ультрафиолет
+ weapon.elecGun.glass_cannon.visible=Видимый свет
+ weapon.elecGun.glass_cannon.xray=Рентген
+ weapon.elecGun.modeChange=Режим стрельбы:
++geiger.fastNeutrons=Быстрые нейтроны:
++geiger.slowNeutrons=Медленные нейтроны:
++geiger.gamma=Гамма:
++geiger.totalDose=Общая полученная доза:
+diff --git a/src/main/resources/assets/hbm/lang/uk_ua.lang b/src/main/resources/assets/hbm/lang/uk_ua.lang
+index 7bfc8f5e..c59c1b4a 100644
+--- a/src/main/resources/assets/hbm/lang/uk_ua.lang
++++ b/src/main/resources/assets/hbm/lang/uk_ua.lang
+@@ -5073,3 +5073,7 @@ tile.crane_unboxer.name=Конвеєр Unboxer
+ tile.ore_tektite_osmiridium.name=Просочений осміридієм тектит
+ tile.tektite.name=Тектит
+ trait.mkuinfected=Заражений
++geiger.fastNeutrons=Быстрые нейтроны:
++geiger.slowNeutrons=Медленные нейтроны:
++geiger.gamma=Гамма:
++geiger.totalDose=Общая полученная доза:
+diff --git a/src/main/resources/assets/hbm/lang/zh_cn.lang b/src/main/resources/assets/hbm/lang/zh_cn.lang
+index b7c95560..e4bcd70d 100644
+--- a/src/main/resources/assets/hbm/lang/zh_cn.lang
++++ b/src/main/resources/assets/hbm/lang/zh_cn.lang
+@@ -7926,3 +7926,7 @@ tile.machine_thresher.suspended=暂停
+ tile.nospawn=生物不会在这个方块上生成!
+ tile.radio_autocal.name=AUTOCAL自动计算机
+ tile.vending_machine.name=  自动售货机
++geiger.fastNeutrons=Fast neutrons:
++geiger.slowNeutrons=Slow neutrons:
++geiger.gamma=Gamma:
++geiger.totalDose=Total dose received:

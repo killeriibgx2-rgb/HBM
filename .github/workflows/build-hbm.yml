@@ -38,6 +38,16 @@ jobs:
             git apply "$p"
           done
 
+      - name: Merge addon sources into the tree (single-jar build)
+        run: |
+          cp -r addon/src/main/java/ru ntm-ce/src/main/java/
+          rm -rf ntm-ce/src/main/java/ru/nick/ntmphysicsplus/core
+          rm -rf ntm-ce/src/main/java/ru/nick/ntmphysicsplus/lib
+          rm -rf ntm-ce/src/main/java/ru/nick/ntmphysicsplus/mixin
+          mkdir -p ntm-ce/src/main/resources/assets
+          cp -r addon/src/main/resources/assets/ntmphysicsplus ntm-ce/src/main/resources/assets/
+          echo "::notice::single-jar merge done (coremod/mixins excluded)"
+
       - name: Set up GraalVM 25
         uses: actions/setup-java@v5
         with:
