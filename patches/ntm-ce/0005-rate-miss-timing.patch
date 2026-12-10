@@ -1,0 +1,15 @@
+diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+index a52fce975..10b6030ce 100644
+--- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
++++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+@@ -236,8 +236,10 @@ public final class FieldManager {
+             return old.total(); // burst control: refresh this cell next tick
+         }
+         st.budgetUsed++;
++        long tMiss = System.nanoTime();
+         Spectrum spec = RadiationField.spectrumAt(x, y, z,
+                 sourcesFor(world, st), worldShield(world), world.getTotalWorldTime() / 20.0);
++        slowLog(st, world, "rate miss", (System.nanoTime() - tMiss) / 1_000_000L, 50L);
+         if (st.rateCur.size() >= RATE_CACHE_SOFT_CAP) {
+             st.ratePrev = st.rateCur;
+             st.rateCur = new ConcurrentHashMap<>();

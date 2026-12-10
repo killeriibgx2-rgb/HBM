@@ -43,6 +43,7 @@ public class PhysicsPlusMain {
     @EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         logger = event.getModLog();
+        ru.nick.ntmphysicsplus.PhysicsPlusConfig.load(event.getSuggestedConfigurationFile());
         PhysicsPlusNetwork.init();
         NetworkRegistry.INSTANCE.registerGuiHandler(instance, new PhysicsPlusGuiHandler());
         // TileEntity registry mapping: without it, chunk watching crashes with

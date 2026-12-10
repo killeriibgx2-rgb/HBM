@@ -72,6 +72,10 @@ public final class ThermalWorldManager {
     }
 
     public static void serverTick() {
+        // master switch (config/ntmphysicsplus.cfg): thermal engine disabled
+        if (!ru.nick.ntmphysicsplus.PhysicsPlusConfig.thermalEngineEnabled) {
+            return;
+        }
         tickCounter++;
         if (tickCounter % STEP_TICKS != 0) {
             return;
