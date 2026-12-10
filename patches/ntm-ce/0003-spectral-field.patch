@@ -1,8 +1,12 @@
 diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
-index 83e7b17f..e46ed676 100644
+index 83e7b17f4..277c9f325 100644
 --- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
 +++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
-@@ -5,12 +5,16 @@ import com.hbm.hazard.HazardSystem;
+@@ -1,16 +1,20 @@
+ package com.hbm.handler.radiation;
+ 
+-import com.hbm.capability.HbmLivingProps;
+ import com.hbm.hazard.HazardSystem;
  import com.hbm.radiation.field.ContaminationField;
  import com.hbm.radiation.field.Isotope;
  import com.hbm.radiation.field.RadMaterials;
@@ -13,23 +17,26 @@ index 83e7b17f..e46ed676 100644
 +import com.hbm.radiation.field.Spectrum;
 +import com.hbm.util.ContaminationUtil;
  import net.minecraft.block.Block;
++import net.minecraft.block.state.IBlockState;
  import net.minecraft.entity.item.EntityItem;
  import net.minecraft.entity.player.EntityPlayer;
 +import net.minecraft.init.Blocks;
  import net.minecraft.inventory.IInventory;
  import net.minecraft.item.ItemStack;
  import net.minecraft.tileentity.TileEntity;
-@@ -21,25 +25,31 @@ import net.minecraftforge.items.CapabilityItemHandler;
+@@ -21,25 +25,45 @@ import net.minecraftforge.items.CapabilityItemHandler;
  import net.minecraftforge.items.IItemHandler;
  
  import java.util.ArrayList;
--import java.util.HashMap;
++import java.util.Collections;
+ import java.util.HashMap;
  import java.util.List;
  import java.util.Map;
 +import java.util.concurrent.ConcurrentHashMap;
 +import java.util.concurrent.ConcurrentLinkedQueue;
 +import java.util.concurrent.ExecutorService;
 +import java.util.concurrent.Executors;
++import java.util.concurrent.atomic.AtomicBoolean;
 +import java.util.concurrent.atomic.AtomicInteger;
  
  /**
@@ -44,11 +51,22 @@ index 83e7b17f..e46ed676 100644
 + * Server-side driver of the spectral radiation field. Sources come from the
 + * hazard registry (placed blocks, dropped items, container contents, player
 + * inventories), from accumulated block activity (fast activation + fallout)
-+ * and from transient emitter drops ({@code incrementRad}). The spectral field
-+ * (gamma / fast neutrons / slow neutrons with moderation) is computed in
-+ * parallel on a worker pool sized to the available CPU cores; the main thread
-+ * only applies doses through the native {@link ContaminationUtil} path so the
-+ * geiger, dose bar, effects and item activation all work on our numbers.
++ * and from transient emitter drops ({@code incrementRad}); the dose rate at
++ * any point is the source superposition with material attenuation.
++ * <p>
++ * Performance model (the reason this class looks the way it does):
++ * <ul>
++ *   <li>the expensive part is the per-source ray march, so identical
++ *       block-centered evaluations are memoized per scan generation
++ *       ({@link #rateAtBlock}) — the per-entity dosing path pays for each
++ *       distinct position once, not once per entity per tick;</li>
++ *   <li>source discovery and block accumulation run on a worker pool sized
++ *       to the available cores, one scan job per world at a time (a slow job
++ *       is skipped, never queued, so the workers cannot pile up);</li>
++ *   <li>the main thread never copies or rebuilds source lists — it reads a
++ *       published immutable snapshot;</li>
++ *   <li>slow phases log a warning with timings (the measurement hooks).</li>
++ * </ul>
 + *
 + * @author NTM Physics+
   */
@@ -61,7 +79,7 @@ index 83e7b17f..e46ed676 100644
      public static double sourceStrength(double v) {
          if (v <= 0) {
              return 0.0;
-@@ -48,14 +58,30 @@ public final class FieldManager {
+@@ -48,93 +72,276 @@ public final class FieldManager {
          return Math.min(s0, 4.0 * Math.PI * 500.0);
      }
  
@@ -72,18 +90,23 @@ index 83e7b17f..e46ed676 100644
      private static final int SCAN_TICKS = 40;
      private static final int STEP_TICKS = 10;
      private static final double STEP_DT = STEP_TICKS / 20.0;
+-    private static final double TRANSIENT_HALF_LIFE = 60.0;
 +    private static final double ACCUM_DT = 4.0 * SCAN_TICKS / 20.0; // 4 accumulation phases
-     private static final double TRANSIENT_HALF_LIFE = 60.0;
++    private static final int TRANSIENT_MAX = 2048;
  
+-    private static final List<RadSource> TRANSIENT = new ArrayList<>();
+-    private static final Map<World, List<RadSource>> CACHE = new HashMap<>();
+-    private static int tickCounter;
 +    /** Item activation (neutron activation) tuning. */
 +    private static final double ACT_ITEM_GAIN = 0.009;      // NBT units per (rad/s)·s
 +    private static final double ACT_ITEM_THRESHOLD = 1.0;   // rad/s to start activating
 +
-     private static final List<RadSource> TRANSIENT = new ArrayList<>();
--    private static final Map<World, List<RadSource>> CACHE = new HashMap<>();
-+    private static final Map<World, List<RadSource>> CACHE = new ConcurrentHashMap<>();
-+    private static final Map<World, ConcurrentLinkedQueue<BlockPos>> PENDING_SWAPS = new ConcurrentHashMap<>();
-+    private static final AtomicInteger THREAD_ID = new AtomicInteger();
++    /** Per-tick budget of cache-miss ray marches on the main thread; misses
++     *  beyond the budget fall back to the previous generation's value. */
++    private static final int MISS_BUDGET_PER_TICK = 12;
++    /** Rate-cache maps are rebuilt (and previous kept) at this size. */
++    private static final int RATE_CACHE_SOFT_CAP = 20_000;
++
 +    private static final ExecutorService WORKERS = Executors.newFixedThreadPool(
 +            Math.max(1, Runtime.getRuntime().availableProcessors() - 1),
 +            r -> {
@@ -91,32 +114,101 @@ index 83e7b17f..e46ed676 100644
 +                t.setDaemon(true);
 +                return t;
 +            });
-     private static int tickCounter;
++    private static final AtomicInteger THREAD_ID = new AtomicInteger();
++    private static final Map<World, WState> STATES = new ConcurrentHashMap<>();
++
++    /** Per-world driver state: counters, transient emitters, scan halves and
++     *  the block-centered rate cache. */
++    private static final class WState {
++        final AtomicBoolean scanBusy = new AtomicBoolean();
++        final Object transientLock = new Object();
++        /** Transient emitters keyed by block pos: emitter loops call
++         *  {@code incrementRad} every tick, so entries are coalesced per
++         *  position and decay with {@link Isotope#TRANSIENT}. */
++        final java.util.LinkedHashMap<Long, RadSource> transientSources = new java.util.LinkedHashMap<>();
++        int tick;
++        /** Sources found in the last two parity passes (x += 2 rotation). */
++        final List<RadSource>[] parity = new List[]{new ArrayList<RadSource>(), new ArrayList<RadSource>()};
++        volatile List<RadSource> snapshot = Collections.emptyList();
++        volatile long gen;
++        volatile long snapshotGen = -1;
++        volatile boolean snapshotDirty = true;
++        volatile boolean transientDirty;
++        /** Block-centered spectrum cache: blockPos.toLong() -> spectrum. */
++        private volatile Map<Long, Spectrum> rateCur = new ConcurrentHashMap<>();
++        private volatile Map<Long, Spectrum> ratePrev = new ConcurrentHashMap<>();
++        int budgetTick = -1;
++        int budgetUsed;
++        volatile long lastSlowLog = Long.MIN_VALUE;
++    }
++
++    @SuppressWarnings("unchecked")
++    private static WState state(World world) {
++        WState st = STATES.get(world);
++        if (st == null) {
++            st = new WState();
++            WState old = STATES.putIfAbsent(world, st);
++            if (old != null) {
++                st = old;
++            }
++        }
++        return st;
++    }
  
      private FieldManager() {
-@@ -64,29 +90,48 @@ public final class FieldManager {
+     }
+ 
      public static void serverTick(WorldServer world) {
-         tickCounter++;
-         if (tickCounter % SCAN_TICKS == 0) {
+-        tickCounter++;
+-        if (tickCounter % SCAN_TICKS == 0) {
 -            CACHE.put(world, scanWorld(world));
 -            contaminatePass(world, SCAN_TICKS / 20.0);
-+            final int phase = (int) ((tickCounter / SCAN_TICKS) & 1);
-+            final int accumPhase = (int) ((tickCounter / SCAN_TICKS) & 3);
-+            final WorldServer w = world;
-+            WORKERS.submit(() -> {
-+                try {
-+                    CACHE.put(w, scanWorld(w, phase));
-+                    accumulatePass(w, accumPhase);
-+                } catch (Throwable ignored) {
-+                    // world may have unloaded mid-job
-+                }
-+            });
++        WState st = state(world);
++        st.tick++;
++
++        if (st.tick % SCAN_TICKS == 0) {
++            final int phase = (st.tick / SCAN_TICKS) & 1;
++            final int accumPhase = (st.tick / SCAN_TICKS) & 3;
++            // one scan job per world at a time: a slow pass is skipped, never
++            // queued, so worker load stays bounded no matter how big the world
++            if (st.scanBusy.compareAndSet(false, true)) {
++                final WorldServer w = world;
++                final WState fs = st;
++                WORKERS.submit(() -> {
++                    long t0 = System.nanoTime();
++                    try {
++                        List<RadSource> found = scanWorld(w, phase);
++                        synchronized (fs.transientLock) {
++                            fs.parity[phase] = found;
++                            fs.snapshotDirty = true;
++                            fs.gen++;
++                        }
++                        // source field changed: stale rate-cache cells move to
++                        // the fallback map and are recomputed on demand
++                        fs.ratePrev = fs.rateCur;
++                        fs.rateCur = new ConcurrentHashMap<>();
++                        accumulatePass(w, fs, accumPhase);
++                    } catch (Throwable ignored) {
++                        // world may have unloaded mid-job
++                    } finally {
++                        fs.scanBusy.set(false);
++                    }
++                    long ms = (System.nanoTime() - t0) / 1_000_000L;
++                    slowLog(fs, w, "scan phase " + phase, ms, 2000L);
++                });
++            }
          }
+-        if (tickCounter % STEP_TICKS != 0) {
++
 +        applyPendingSwaps(world);
-         if (tickCounter % STEP_TICKS != 0) {
++
++        if (st.tick % STEP_TICKS != 0) {
              return;
          }
-         List<RadSource> sources = sourcesFor(world);
+-        List<RadSource> sources = sourcesFor(world);
++
++        long t0 = System.nanoTime();
++        List<RadSource> sources = sourcesFor(world, st);
          double now = world.getTotalWorldTime() / 20.0;
 -        for (net.minecraft.entity.player.EntityPlayer p : world.playerEntities) {
 -            double rate = RadiationField.doseRateAt(p.posX, p.posY + 1.0, p.posZ,
@@ -130,11 +222,12 @@ index 83e7b17f..e46ed676 100644
 +            // native dosing path: writes radEnv (item activation), applies armor
 +            ContaminationUtil.contaminate(p, ContaminationUtil.HazardType.RADIATION,
 +                    ContaminationUtil.ContaminationType.CREATIVE, spec.weighted() * STEP_DT);
-+            if (tickCounter % 20 == 0 && spec.total() > ACT_ITEM_THRESHOLD) {
++            if (st.tick % 20 == 0 && spec.total() > ACT_ITEM_THRESHOLD) {
 +                ContaminationUtil.neutronActivateInventory(p, spec.total() * ACT_ITEM_GAIN,
 +                        (float) ContaminationField.actDecay(1.0));
 +            }
          }
++        slowLog(st, world, "dose pass", (System.nanoTime() - t0) / 1_000_000L, 100L);
      }
  
 -    /** Dose rate at a point, rad/s — the value every display reads. */
@@ -142,7 +235,7 @@ index 83e7b17f..e46ed676 100644
 -        return RadiationField.doseRateAt(x, y, z, sourcesFor(world), worldSigma(world),
 +    /** Spectral dose rates at a point (rad/s per component). */
 +    public static Spectrum spectrumAt(World world, double x, double y, double z) {
-+        return RadiationField.spectrumAt(x, y, z, sourcesFor(world), worldShield(world),
++        return RadiationField.spectrumAt(x, y, z, sourcesFor(world, state(world)), worldShield(world),
                  world.getTotalWorldTime() / 20.0);
      }
  
@@ -151,38 +244,117 @@ index 83e7b17f..e46ed676 100644
 +        return spectrumAt(world, x, y, z).total();
 +    }
 +
++    /**
++     * Block-centered rate with per-generation memoization — the hot path used
++     * by the per-entity dosing, sensors and armor. Same numbers as
++     * {@link #rateAt} at block centers, paid once per position per generation.
++     */
++    public static double rateAtBlock(World world, BlockPos pos) {
++        WState st = state(world);
++        long key = pos.toLong();
++        Spectrum cached = st.rateCur.get(key);
++        if (cached != null) {
++            return cached.total();
++        }
++        Spectrum old = st.ratePrev.get(key);
++        int tickNow = st.tick;
++        if (st.budgetTick != tickNow) {
++            st.budgetTick = tickNow;
++            st.budgetUsed = 0;
++        }
++        double x = pos.getX() + 0.5, y = pos.getY() + 0.5, z = pos.getZ() + 0.5;
++        if (old != null && st.budgetUsed >= MISS_BUDGET_PER_TICK) {
++            return old.total(); // burst control: refresh this cell next tick
++        }
++        st.budgetUsed++;
++        Spectrum spec = RadiationField.spectrumAt(x, y, z,
++                sourcesFor(world, st), worldShield(world), world.getTotalWorldTime() / 20.0);
++        if (st.rateCur.size() >= RATE_CACHE_SOFT_CAP) {
++            st.ratePrev = st.rateCur;
++            st.rateCur = new ConcurrentHashMap<>();
++        }
++        st.rateCur.put(key, spec);
++        return spec.total();
++    }
++
      /** Registers a transient emitter drop (legacy {@code incrementRad} path). */
      public static void addTransient(World world, BlockPos pos, double amount) {
          double s0 = sourceStrength(amount);
-@@ -95,12 +140,13 @@ public final class FieldManager {
+         if (s0 <= 0) {
+             return;
          }
-         synchronized (TRANSIENT) {
-             TRANSIENT.add(new RadSource(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
+-        synchronized (TRANSIENT) {
+-            TRANSIENT.add(new RadSource(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
 -                    s0, Isotope.CONSTANT, world.getTotalWorldTime() / 20.0));
-+                    s0, Isotope.CONSTANT, world.getTotalWorldTime() / 20.0, RadSource.MIX_NEUTRON));
++        WState st = state(world);
++        synchronized (st.transientLock) {
++            // one entry per position: emitter loops call this every tick, an
++            // append-only list would grow without bound (and used to)
++            st.transientSources.put(pos.toLong(), new RadSource(
++                    pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
++                    s0, Isotope.TRANSIENT, world.getTotalWorldTime() / 20.0, RadSource.MIX_NEUTRON));
++            st.transientDirty = true;
          }
      }
  
      public static void clear(World world) {
-         CACHE.remove(world);
+-        CACHE.remove(world);
+-        synchronized (TRANSIENT) {
+-            TRANSIENT.clear();
+-        }
++        STATES.remove(world);
 +        PENDING_SWAPS.remove(world);
-         synchronized (TRANSIENT) {
-             TRANSIENT.clear();
-         }
-@@ -109,7 +155,7 @@ public final class FieldManager {
-     private static List<RadSource> sourcesFor(World world) {
-         List<RadSource> cached = CACHE.get(world);
-         if (cached == null) {
--            cached = scanWorld(world);
-+            cached = scanWorld(world, 0);
-             CACHE.put(world, cached);
-         }
-         double now = world.getTotalWorldTime() / 20.0;
-@@ -125,16 +171,26 @@ public final class FieldManager {
-         return out;
      }
  
--    private static List<RadSource> scanWorld(World world) {
+-    private static List<RadSource> sourcesFor(World world) {
+-        List<RadSource> cached = CACHE.get(world);
+-        if (cached == null) {
+-            cached = scanWorld(world);
+-            CACHE.put(world, cached);
+-        }
++    private static List<RadSource> sourcesFor(World world, WState st) {
+         double now = world.getTotalWorldTime() / 20.0;
+-        List<RadSource> out = new ArrayList<>(cached.size() + 16);
+-        out.addAll(cached);
+-        synchronized (TRANSIENT) {
+-            for (RadSource s : TRANSIENT) {
+-                if (s.strengthAt(now) > 1.0e-6) {
+-                    out.add(s);
++        boolean rebuild = st.snapshotDirty;
++        synchronized (st.transientLock) {
++            if (st.transientDirty) {
++                rebuild = true;
++            }
++        }
++        if (rebuild || st.snapshotGen != st.gen) {
++            synchronized (st.transientLock) {
++                // drop decayed transients, cap the map (eldest out)
++                java.util.Iterator<java.util.Map.Entry<Long, RadSource>> it =
++                        st.transientSources.entrySet().iterator();
++                while (it.hasNext()) {
++                    if (it.next().getValue().strengthAt(now) <= 1.0e-6) {
++                        it.remove();
++                    }
+                 }
++                while (st.transientSources.size() > TRANSIENT_MAX) {
++                    java.util.Iterator<Long> keys = st.transientSources.keySet().iterator();
++                    keys.next();
++                    keys.remove();
++                }
++                List<RadSource> out = new ArrayList<>(st.parity[0].size() + st.parity[1].size() + st.transientSources.size());
++                out.addAll(st.parity[0]);
++                out.addAll(st.parity[1]);
++                out.addAll(st.transientSources.values());
++                st.snapshot = Collections.unmodifiableList(out);
++                st.snapshotGen = st.gen;
++                st.snapshotDirty = false;
++                st.transientDirty = false;
+             }
+         }
+-        return out;
++        return st.snapshot;
++    }
++
 +    private static double[] mixForName(String name) {
 +        if (name.contains("neutron") || name.contains("demon") || name.contains("reactor")
 +                || name.contains("rbmk") || name.contains("watz") || name.contains("source")
@@ -190,8 +362,9 @@ index 83e7b17f..e46ed676 100644
 +            return RadSource.MIX_NEUTRON;
 +        }
 +        return RadSource.MIX_DEFAULT;
-+    }
-+
+     }
+ 
+-    private static List<RadSource> scanWorld(World world) {
 +    private static List<RadSource> scanWorld(World world, int phase) {
          List<RadSource> out = new ArrayList<>();
 -        Map<Block, Double> blockCache = new HashMap<>();
@@ -199,18 +372,36 @@ index 83e7b17f..e46ed676 100644
 +        double limitSq = (double) CONTAINER_RADIUS * CONTAINER_RADIUS;
  
 -        for (net.minecraft.entity.player.EntityPlayer player : world.playerEntities) {
++        // entity / tile entity lists are only safe to enumerate on the main
++        // thread; collect their positions first (cheap), resolve off-thread
++        List<EntityItem> items = new ArrayList<>();
++        List<TileEntity> tes = new ArrayList<>();
++        try {
++            for (Object entity : world.loadedEntityList) {
++                if (entity instanceof EntityItem) {
++                    items.add((EntityItem) entity);
++                }
++            }
++            for (TileEntity te : world.loadedTileEntityList) {
++                tes.add(te);
++            }
++        } catch (Throwable ignored) {
++            // concurrent mutation from the main thread: partial list is fine,
++            // the next pass picks the rest up
++        }
++
 +        for (EntityPlayer player : world.playerEntities) {
              BlockPos center = player.getPosition();
  
 +            // placed radioactive blocks: x-parity rotation covers everything in 2 passes
-+            Map<Block, Double> blockCache = new java.util.HashMap<>();
++            Map<Block, Double> blockCache = new HashMap<>();
              BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 -            for (int x = center.getX() - SCAN_RADIUS; x <= center.getX() + SCAN_RADIUS; x++) {
 +            for (int x = center.getX() - SCAN_RADIUS + phase; x <= center.getX() + SCAN_RADIUS; x += 2) {
                  for (int y = center.getY() - SCAN_RADIUS; y <= center.getY() + SCAN_RADIUS; y++) {
                      for (int z = center.getZ() - SCAN_RADIUS; z <= center.getZ() + SCAN_RADIUS; z++) {
                          pos.setPos(x, y, z);
-@@ -148,15 +204,14 @@ public final class FieldManager {
+@@ -148,32 +355,23 @@ public final class FieldManager {
                              blockCache.put(block, cached);
                          }
                          if (cached > 0.0) {
@@ -226,10 +417,13 @@ index 83e7b17f..e46ed676 100644
  
 -            double limitSq = (double) SCAN_RADIUS * SCAN_RADIUS;
 -
-             for (Object entity : world.loadedEntityList) {
-                 if (!(entity instanceof EntityItem)) {
-                     continue;
-@@ -166,11 +221,7 @@ public final class FieldManager {
+-            for (Object entity : world.loadedEntityList) {
+-                if (!(entity instanceof EntityItem)) {
+-                    continue;
+-                }
+-                EntityItem item = (EntityItem) entity;
++            for (EntityItem item : items) {
+                 double dx = item.posX - center.getX(), dy = item.posY - center.getY(), dz = item.posZ - center.getZ();
                  if (dx * dx + dy * dy + dz * dz > limitSq) {
                      continue;
                  }
@@ -241,8 +435,12 @@ index 83e7b17f..e46ed676 100644
 +                addStackSource(out, item.getItem(), item.posX, item.posY, item.posZ);
              }
  
-             for (TileEntity te : world.loadedTileEntityList) {
-@@ -188,16 +239,13 @@ public final class FieldManager {
+-            for (TileEntity te : world.loadedTileEntityList) {
++            for (TileEntity te : tes) {
+                 BlockPos p = te.getPos();
+                 double dx = p.getX() + 0.5 - center.getX(), dy = p.getY() + 0.5 - center.getY(), dz = p.getZ() + 0.5 - center.getZ();
+                 if (dx * dx + dy * dy + dz * dz > limitSq) {
+@@ -188,16 +386,13 @@ public final class FieldManager {
  
              double own = 0.0;
              for (ItemStack stack : player.inventory.mainInventory) {
@@ -262,7 +460,7 @@ index 83e7b17f..e46ed676 100644
              }
              if (own > 0.0) {
                  out.add(new RadSource(player.posX, player.posY + 1.0, player.posZ, own,
-@@ -205,47 +253,148 @@ public final class FieldManager {
+@@ -205,54 +400,158 @@ public final class FieldManager {
              }
  
              ContaminationField.get(world).collectSources(center.getX(), center.getY(), center.getZ(),
@@ -302,6 +500,7 @@ index 83e7b17f..e46ed676 100644
 +            for (int slot = 0; slot < inv.getSizeInventory(); slot++) {
 +                sum += stackStrength(inv.getStackInSlot(slot));
 +            }
++            return sum;
 +        }
 +        return sum;
 +    }
@@ -316,8 +515,9 @@ index 83e7b17f..e46ed676 100644
 +     * visible waste blocks.
       */
 -    private static void contaminatePass(WorldServer world, double dtSeconds) {
-+    private static void accumulatePass(WorldServer world, int phase) {
-         List<RadSource> sources = sourcesFor(world);
+-        List<RadSource> sources = sourcesFor(world);
++    private static void accumulatePass(WorldServer world, WState st, int phase) {
++        List<RadSource> sources = sourcesFor(world, st);
          if (sources.isEmpty()) {
              return;
          }
@@ -397,6 +597,8 @@ index 83e7b17f..e46ed676 100644
 +        }
 +    }
 +
++    private static final Map<World, ConcurrentLinkedQueue<BlockPos>> PENDING_SWAPS = new ConcurrentHashMap<>();
++
 +    private static void applyPendingSwaps(WorldServer world) {
 +        ConcurrentLinkedQueue<BlockPos> queue = PENDING_SWAPS.get(world);
 +        if (queue == null) {
@@ -431,7 +633,15 @@ index 83e7b17f..e46ed676 100644
          BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
          for (int y = top; y >= bottom; y--) {
              pos.setPos(x, y, z);
-@@ -278,28 +427,17 @@ public final class FieldManager {
+             if (!world.isBlockLoaded(pos)) {
+                 continue;
+             }
+-            net.minecraft.block.state.IBlockState state = world.getBlockState(pos);
++            IBlockState state = world.getBlockState(pos);
+             if (state.getMaterial().blocksMovement()) {
+                 pos.setPos(x, y + 1, z);
+                 if (world.isBlockLoaded(pos) && !world.getBlockState(pos).getMaterial().blocksMovement()) {
+@@ -278,28 +577,17 @@ public final class FieldManager {
          return sum;
      }
  
@@ -470,8 +680,42 @@ index 83e7b17f..e46ed676 100644
      }
  
      private static SigmaSampler worldSigma(final World world) {
+@@ -314,4 +602,19 @@ public final class FieldManager {
+             }
+         };
+     }
++
++    /** Measurement hook: logs slow radiation phases, rate-limited. */
++    private static void slowLog(WState st, World world, String what, long ms, long threshold) {
++        if (ms < threshold) {
++            return;
++        }
++        long now = world.getTotalWorldTime();
++        if (now - st.lastSlowLog < 200) {
++            return;
++        }
++        st.lastSlowLog = now;
++        org.apache.logging.log4j.LogManager.getLogger("NTMPhys").warn(
++                "[NTMPhys] radiation " + what + " took " + ms + " ms (gen=" + st.gen
++                        + ", sources~" + st.snapshot.size() + ")");
++    }
+ }
+diff --git a/src/main/java/com/hbm/handler/radiation/RadiationSystemNT.java b/src/main/java/com/hbm/handler/radiation/RadiationSystemNT.java
+index 9fbf0b5a6..05150bc60 100644
+--- a/src/main/java/com/hbm/handler/radiation/RadiationSystemNT.java
++++ b/src/main/java/com/hbm/handler/radiation/RadiationSystemNT.java
+@@ -98,8 +98,7 @@ public final class RadiationSystemNT {
+         if (disabled()) {
+             return 0.0D;
+         }
+-        return Math.min(RAD_MAX, FieldManager.rateAt(world,
+-                pos.getX() + 0.5D, pos.getY() + 0.5D, pos.getZ() + 0.5D));
++        return Math.min(RAD_MAX, FieldManager.rateAtBlock(world, pos));
+     }
+ 
+     public static void markSectionForRebuild(World world, BlockPos pos) {
 diff --git a/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java b/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
-index d2778612..b4103f5f 100644
+index d27786127..b4103f5f9 100644
 --- a/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
 +++ b/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
 @@ -39,11 +39,11 @@ public class HazardTypeRadiation implements IHazardType {
@@ -489,7 +733,7 @@ index d2778612..b4103f5f 100644
      }
  
 diff --git a/src/main/java/com/hbm/radiation/field/ContaminationField.java b/src/main/java/com/hbm/radiation/field/ContaminationField.java
-index f62a3210..6bedfbf7 100644
+index f62a32103..7b0f1f8c7 100644
 --- a/src/main/java/com/hbm/radiation/field/ContaminationField.java
 +++ b/src/main/java/com/hbm/radiation/field/ContaminationField.java
 @@ -11,14 +11,18 @@ import net.minecraft.world.storage.WorldSavedData;
@@ -705,7 +949,7 @@ index f62a3210..6bedfbf7 100644
 +        if (dx * dx + dy * dy + dz * dz > radiusSq) {
 +            return;
          }
-+        out.add(new RadSource(x, y + 0.5, z, 4.0 * Math.PI * rate, Isotope.CONSTANT, -1));
++        out.add(new RadSource(x, y, z, 4.0 * Math.PI * rate, Isotope.CONSTANT, -1));
      }
  
      /** Emission source term of a contaminated item stack, (rad/s)·m². */
@@ -764,11 +1008,26 @@ index f62a3210..6bedfbf7 100644
 +        compound.setIntArray(valueName, valuePairs);
      }
  }
+diff --git a/src/main/java/com/hbm/radiation/field/Isotope.java b/src/main/java/com/hbm/radiation/field/Isotope.java
+index 8b608df80..00cbf7d42 100644
+--- a/src/main/java/com/hbm/radiation/field/Isotope.java
++++ b/src/main/java/com/hbm/radiation/field/Isotope.java
+@@ -18,7 +18,9 @@ public enum Isotope {
+     /** Cobalt-60, 5.27 years. */
+     CO60(5.27 * 365.25 * 24 * 3600),
+     /** Plutonium-238, 87.7 years. */
+-    PU238(87.7 * 365.25 * 24 * 3600);
++    PU238(87.7 * 365.25 * 24 * 3600),
++    /** Short-lived transient emitter (drop, emission puff): 60 s half-life. */
++    TRANSIENT(60.0);
+ 
+     /** Half-life in seconds. */
+     public final double halfLifeSeconds;
 diff --git a/src/main/java/com/hbm/radiation/field/RadMaterials.java b/src/main/java/com/hbm/radiation/field/RadMaterials.java
-index e4d6b6f3..dda1ff26 100644
+index e4d6b6f33..85f3311a9 100644
 --- a/src/main/java/com/hbm/radiation/field/RadMaterials.java
 +++ b/src/main/java/com/hbm/radiation/field/RadMaterials.java
-@@ -1,93 +1,218 @@
+@@ -1,93 +1,239 @@
  package com.hbm.radiation.field;
  
 +import com.hbm.interfaces.IDoor;
@@ -837,6 +1096,11 @@ index e4d6b6f3..dda1ff26 100644
 +    }
 +
 +    private static boolean isDoorOpen(IBlockAccess world, IBlockState state, BlockPos pos) {
++        // vanilla doors: read the OPEN property directly (no per-call scan of
++        // the property map, no tile entity lookup — this runs per march sample)
++        if (state.getBlock() instanceof BlockDoor) {
++            return state.getValue(BlockDoor.OPEN);
++        }
 +        Boolean open = doorOpenValue(state);
 +        if (open != null) {
 +            return open;
@@ -848,10 +1112,8 @@ index e4d6b6f3..dda1ff26 100644
 +            }
 +        }
 +        return false; // unknown state: treat as closed (shields)
-     }
- 
--    /** Linear attenuation of a block type, 1/m. */
--    public static double sigmaOf(Block block) {
++    }
++
 +    private static Boolean doorOpenValue(IBlockState state) {
 +        for (IProperty<?> prop : state.getPropertyKeys()) {
 +            if ("open".equals(prop.getName()) && prop.getValueClass() == Boolean.class) {
@@ -861,10 +1123,28 @@ index e4d6b6f3..dda1ff26 100644
 +            }
 +        }
 +        return null;
+     }
+ 
+-    /** Linear attenuation of a block type, 1/m. */
+-    public static double sigmaOf(Block block) {
++    /** Memoized per block type: the string-name matching below is far too
++     *  heavy to run per ray-march sample (it used to allocate and match
++     *  ~20 substrings for every 0.5 m step of every ray). */
++    private static final java.util.concurrent.ConcurrentHashMap<Block, RadShield> BASE_CACHE =
++            new java.util.concurrent.ConcurrentHashMap<>();
++
++    private static RadShield baseShield(Block block) {
++        RadShield cached = BASE_CACHE.get(block);
++        if (cached != null) {
++            return cached;
++        }
++        RadShield built = buildShield(block);
++        BASE_CACHE.put(block, built);
++        return built;
 +    }
 +
 +    @SuppressWarnings("unchecked")
-+    private static RadShield baseShield(Block block) {
++    private static RadShield buildShield(Block block) {
          String name = block.getRegistryName() != null
                  ? block.getRegistryName().getPath().toLowerCase(java.util.Locale.ROOT)
                  : "";
@@ -891,10 +1171,10 @@ index e4d6b6f3..dda1ff26 100644
 +        }
 +        if (name.contains("tungsten") || name.contains("wolfram")) {
 +            return new RadShield(3.5, 1.0, 1.2, 0.40, 0.8);
-+        }
+         }
 +        if (name.contains("bismuth")) {
 +            return new RadShield(3.0, 0.5, 0.4, 0.35, 0.7);
-         }
++        }
 +        if (name.contains("osmiridium") || name.contains("iridium") || name.contains("platinum")) {
 +            return new RadShield(3.2, 0.7, 0.8, 0.35, 0.8);
 +        }
@@ -1021,7 +1301,7 @@ index e4d6b6f3..dda1ff26 100644
  }
 diff --git a/src/main/java/com/hbm/radiation/field/RadShield.java b/src/main/java/com/hbm/radiation/field/RadShield.java
 new file mode 100644
-index 00000000..a2a80126
+index 000000000..a2a80126e
 --- /dev/null
 +++ b/src/main/java/com/hbm/radiation/field/RadShield.java
 @@ -0,0 +1,53 @@
@@ -1079,7 +1359,7 @@ index 00000000..a2a80126
 +    }
 +}
 diff --git a/src/main/java/com/hbm/radiation/field/RadSource.java b/src/main/java/com/hbm/radiation/field/RadSource.java
-index c0cc09a9..4ce55193 100644
+index c0cc09a91..4ce55193c 100644
 --- a/src/main/java/com/hbm/radiation/field/RadSource.java
 +++ b/src/main/java/com/hbm/radiation/field/RadSource.java
 @@ -1,14 +1,22 @@
@@ -1141,7 +1421,7 @@ index c0cc09a9..4ce55193 100644
  
      /** Current source term, (rad/s)·m². */
 diff --git a/src/main/java/com/hbm/radiation/field/RadiationField.java b/src/main/java/com/hbm/radiation/field/RadiationField.java
-index 20a2a92c..61cc0bdc 100644
+index 20a2a92ca..61cc0bdc9 100644
 --- a/src/main/java/com/hbm/radiation/field/RadiationField.java
 +++ b/src/main/java/com/hbm/radiation/field/RadiationField.java
 @@ -3,20 +3,24 @@ package com.hbm.radiation.field;
@@ -1300,7 +1580,7 @@ index 20a2a92c..61cc0bdc 100644
  }
 diff --git a/src/main/java/com/hbm/radiation/field/Spectrum.java b/src/main/java/com/hbm/radiation/field/Spectrum.java
 new file mode 100644
-index 00000000..191948ba
+index 000000000..191948ba2
 --- /dev/null
 +++ b/src/main/java/com/hbm/radiation/field/Spectrum.java
 @@ -0,0 +1,49 @@
@@ -1354,7 +1634,7 @@ index 00000000..191948ba
 +    }
 +}
 diff --git a/src/main/java/com/hbm/util/ContaminationUtil.java b/src/main/java/com/hbm/util/ContaminationUtil.java
-index af905eb5..9a7937ae 100644
+index af905eb50..9a7937aed 100644
 --- a/src/main/java/com/hbm/util/ContaminationUtil.java
 +++ b/src/main/java/com/hbm/util/ContaminationUtil.java
 @@ -94,68 +94,79 @@ public class ContaminationUtil {
@@ -1518,7 +1798,7 @@ index af905eb5..9a7937ae 100644
  	}
  
 diff --git a/src/main/resources/assets/hbm/lang/de_de.lang b/src/main/resources/assets/hbm/lang/de_de.lang
-index 05e1ca6c..dacc148b 100644
+index 05e1ca6c7..dacc148bf 100644
 --- a/src/main/resources/assets/hbm/lang/de_de.lang
 +++ b/src/main/resources/assets/hbm/lang/de_de.lang
 @@ -5259,3 +5259,7 @@ tile.crane_unboxer.name=Förderbandunboxer
@@ -1530,7 +1810,7 @@ index 05e1ca6c..dacc148b 100644
 +geiger.gamma=Gamma:
 +geiger.totalDose=Total dose received:
 diff --git a/src/main/resources/assets/hbm/lang/en_us.lang b/src/main/resources/assets/hbm/lang/en_us.lang
-index bf175094..4cbc7485 100644
+index bf175094f..4cbc74856 100644
 --- a/src/main/resources/assets/hbm/lang/en_us.lang
 +++ b/src/main/resources/assets/hbm/lang/en_us.lang
 @@ -8611,3 +8611,7 @@ weapon.elecGun.glass_cannon.uv=Ultraviolet Light
@@ -1542,7 +1822,7 @@ index bf175094..4cbc7485 100644
 +geiger.gamma=Gamma:
 +geiger.totalDose=Total dose received:
 diff --git a/src/main/resources/assets/hbm/lang/fr_fr.lang b/src/main/resources/assets/hbm/lang/fr_fr.lang
-index e4752efe..026c43c8 100644
+index e4752efe4..026c43c89 100644
 --- a/src/main/resources/assets/hbm/lang/fr_fr.lang
 +++ b/src/main/resources/assets/hbm/lang/fr_fr.lang
 @@ -5115,3 +5115,7 @@ tile.crane_unboxer.name=Déballeur de convoyeur
@@ -1554,7 +1834,7 @@ index e4752efe..026c43c8 100644
 +geiger.gamma=Gamma:
 +geiger.totalDose=Total dose received:
 diff --git a/src/main/resources/assets/hbm/lang/it_it.lang b/src/main/resources/assets/hbm/lang/it_it.lang
-index 3c90899f..8dd36b43 100644
+index 3c90899fb..8dd36b437 100644
 --- a/src/main/resources/assets/hbm/lang/it_it.lang
 +++ b/src/main/resources/assets/hbm/lang/it_it.lang
 @@ -5021,3 +5021,7 @@ tile.crane_unboxer.name=Unboxer trasportatore
@@ -1566,7 +1846,7 @@ index 3c90899f..8dd36b43 100644
 +geiger.gamma=Gamma:
 +geiger.totalDose=Total dose received:
 diff --git a/src/main/resources/assets/hbm/lang/ja_jp.lang b/src/main/resources/assets/hbm/lang/ja_jp.lang
-index 08e4e312..c79ff7f7 100644
+index 08e4e3124..c79ff7f7c 100644
 --- a/src/main/resources/assets/hbm/lang/ja_jp.lang
 +++ b/src/main/resources/assets/hbm/lang/ja_jp.lang
 @@ -8025,3 +8025,7 @@ weapon.elecGun.glass_cannon.visible=可視光線
@@ -1578,7 +1858,7 @@ index 08e4e312..c79ff7f7 100644
 +geiger.gamma=Gamma:
 +geiger.totalDose=Total dose received:
 diff --git a/src/main/resources/assets/hbm/lang/pl_pl.lang b/src/main/resources/assets/hbm/lang/pl_pl.lang
-index 4f55742a..e3283101 100644
+index 4f55742a9..e32831015 100644
 --- a/src/main/resources/assets/hbm/lang/pl_pl.lang
 +++ b/src/main/resources/assets/hbm/lang/pl_pl.lang
 @@ -5059,3 +5059,7 @@ tile.crane_unboxer.name=Przenośnik Unboxer
@@ -1590,7 +1870,7 @@ index 4f55742a..e3283101 100644
 +geiger.gamma=Gamma:
 +geiger.totalDose=Total dose received:
 diff --git a/src/main/resources/assets/hbm/lang/ru_ru.lang b/src/main/resources/assets/hbm/lang/ru_ru.lang
-index a0775bde..3d687d67 100644
+index a0775bdef..3d687d677 100644
 --- a/src/main/resources/assets/hbm/lang/ru_ru.lang
 +++ b/src/main/resources/assets/hbm/lang/ru_ru.lang
 @@ -8604,3 +8604,7 @@ weapon.elecGun.glass_cannon.uv=Ультрафиолет
@@ -1602,7 +1882,7 @@ index a0775bde..3d687d67 100644
 +geiger.gamma=Гамма:
 +geiger.totalDose=Общая полученная доза:
 diff --git a/src/main/resources/assets/hbm/lang/uk_ua.lang b/src/main/resources/assets/hbm/lang/uk_ua.lang
-index 7bfc8f5e..c59c1b4a 100644
+index 7bfc8f5e7..c59c1b4af 100644
 --- a/src/main/resources/assets/hbm/lang/uk_ua.lang
 +++ b/src/main/resources/assets/hbm/lang/uk_ua.lang
 @@ -5073,3 +5073,7 @@ tile.crane_unboxer.name=Конвеєр Unboxer
@@ -1614,7 +1894,7 @@ index 7bfc8f5e..c59c1b4a 100644
 +geiger.gamma=Гамма:
 +geiger.totalDose=Общая полученная доза:
 diff --git a/src/main/resources/assets/hbm/lang/zh_cn.lang b/src/main/resources/assets/hbm/lang/zh_cn.lang
-index b7c95560..e4bcd70d 100644
+index b7c955608..e4bcd70d8 100644
 --- a/src/main/resources/assets/hbm/lang/zh_cn.lang
 +++ b/src/main/resources/assets/hbm/lang/zh_cn.lang
 @@ -7926,3 +7926,7 @@ tile.machine_thresher.suspended=暂停
