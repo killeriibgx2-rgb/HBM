@@ -1,0 +1,275 @@
+diff --git a/src/main/java/com/hbm/blocks/machine/RadSensor.java b/src/main/java/com/hbm/blocks/machine/RadSensor.java
+index 640857479..956673096 100644
+--- a/src/main/java/com/hbm/blocks/machine/RadSensor.java
++++ b/src/main/java/com/hbm/blocks/machine/RadSensor.java
+@@ -41,7 +41,7 @@ public class RadSensor extends BlockContainer {
+ 
+ 	    	TileEntityRadSensor entity = (TileEntityRadSensor) world.getTileEntity(pos);
+ 	    	player.sendMessage(new TextComponentString("§6===== ☢ Radiaton Sensor ☢ =====§r"));
+-    		player.sendMessage(new TextComponentString("§eCurrent chunk radiation: §a"+entity.chunkRads+" RAD/s§r"));
++    		player.sendMessage(new TextComponentString("§eCurrent chunk radiation: §a"+com.hbm.util.ContaminationUtil.fmtRad(entity.chunkRads)+" RAD/s§r"));
+ 			player.sendMessage(new TextComponentString("§eRedstone signal output: §c"+entity.redstoneOutput+"§r"));
+ 			player.sendMessage(new TextComponentString("§eRecieved radiation dose: §a"+entity.recievedDose+" RAD§r"));
+ 			player.sendMessage(new TextComponentString("§eComparator signal output: §c"+entity.comparatorOutput+"§r"));
+diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+index 10b6030ce..7760714df 100644
+--- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
++++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+@@ -213,6 +213,22 @@ public final class FieldManager {
+         return spectrumAt(world, x, y, z).total();
+     }
+ 
++    /** The block's own emission at 1 m, rad/s per component: hazard-registry
++     *  radioactivity plus accumulated activation/fallout activity. */
++    public static Spectrum blockEmissionAt(World world, BlockPos pos) {
++        Block block = world.getBlockState(pos).getBlock();
++        double hazardRate = sourceStrength(HazardSystem.getRawRadsFromBlock(block)) / (4.0 * Math.PI);
++        double[] mix = mixForName(block.getRegistryName() != null ? block.getRegistryName().getPath() : "");
++        double actRate = 0.0;
++        if (world instanceof WorldServer) {
++            actRate = ContaminationField.get(world).emissionAt(pos);
++        }
++        double g = hazardRate * mix[0] + actRate * RadSource.MIX_DEFAULT[0];
++        double f = hazardRate * mix[1] + actRate * RadSource.MIX_DEFAULT[1];
++        double sl = hazardRate * mix[2] + actRate * RadSource.MIX_DEFAULT[2];
++        return new Spectrum(g, f, sl);
++    }
++
+     /**
+      * Block-centered rate with per-generation memoization — the hot path used
+      * by the per-entity dosing, sensors and armor. Same numbers as
+diff --git a/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java b/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
+index b4103f5f9..c012bdd06 100644
+--- a/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
++++ b/src/main/java/com/hbm/hazard/type/HazardTypeRadiation.java
+@@ -39,11 +39,11 @@ public class HazardTypeRadiation implements IHazardType {
+ 		if(level == 0) return;
+ 		double rate = com.hbm.handler.radiation.FieldManager.sourceStrength(level) / (4.0D * Math.PI); // rad/s at 1 m
+ 		list.add("§a[" + I18nUtil.resolveKey("trait.radioactive") + "]");
+-		list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s");
++		list.add(" §e" + Library.roundFloat(rate * ContaminationUtil.DISPLAY_SCALE, 2) + " rad/s");
+ 
+         if (stack.getCount() > 1) {
+             double stackRate = com.hbm.handler.radiation.FieldManager.sourceStrength(level * stack.getCount()) / (4.0D * Math.PI);
+-            list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate, 2) + " rad/s");
++            list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate * ContaminationUtil.DISPLAY_SCALE, 2) + " rad/s");
+         }
+     }
+ 
+diff --git a/src/main/java/com/hbm/util/ContaminationUtil.java b/src/main/java/com/hbm/util/ContaminationUtil.java
+index 9a7937aed..8654db983 100644
+--- a/src/main/java/com/hbm/util/ContaminationUtil.java
++++ b/src/main/java/com/hbm/util/ContaminationUtil.java
+@@ -109,18 +109,11 @@ public class ContaminationUtil {
+             sendSpectrumLines(player, spec);
+         } else if (hit != null && hit.typeOfHit == net.minecraft.util.math.RayTraceResult.Type.BLOCK
+                 && player.isSneaking()) {
+-            // shift-aim at a block: its three shielding parameters
+-            com.hbm.radiation.field.RadShield sh =
+-                    com.hbm.radiation.field.RadMaterials.shieldAt(player.world, hit.getBlockPos());
+-            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.fastNeutrons")
+-                    .appendSibling(new net.minecraft.util.text.TextComponentString(String.format(java.util.Locale.ROOT, " Σ=%.2f/m", sh.sigmaFast)))
+-                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
+-            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.slowNeutrons")
+-                    .appendSibling(new net.minecraft.util.text.TextComponentString(String.format(java.util.Locale.ROOT, " Σ=%.2f/m", sh.sigmaSlow)))
+-                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
+-            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.gamma")
+-                    .appendSibling(new net.minecraft.util.text.TextComponentString(String.format(java.util.Locale.ROOT, " Σ=%.2f/m", sh.sigmaGamma)))
+-                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
++            // shift-aim at a block: its own radioactivity, rad/s at 1 m
++            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.blockEmission")
++                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.GOLD)));
++            sendSpectrumLines(player,
++                    com.hbm.handler.radiation.FieldManager.blockEmissionAt(player.world, hit.getBlockPos()));
+         } else {
+             // default: spectral rates at the player's position
+             com.hbm.radiation.field.Spectrum spec = com.hbm.handler.radiation.FieldManager.spectrumAt(
+@@ -134,8 +127,8 @@ public class ContaminationUtil {
+         double resKoeff = HazmatRegistry.getResistance(player) * 100.0;
+ 
+         String eRadS = fmtRad(eRad);
+-        String resS = String.format(java.util.Locale.ROOT, "%.6f", res);
+-        String resKoeffS = String.format(java.util.Locale.ROOT, "%.2f", resKoeff);
++        String resS = trimZeros(String.format(java.util.Locale.ROOT, "%.2f", res));
++        String resKoeffS = trimZeros(String.format(java.util.Locale.ROOT, "%.2f", resKoeff));
+         String resPrefix = "" + net.minecraft.util.text.TextFormatting.WHITE;
+         if (resKoeff > 0) resPrefix += net.minecraft.util.text.TextFormatting.GREEN;
+ 
+@@ -159,11 +152,59 @@ public class ContaminationUtil {
+                 .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.YELLOW)));
+     }
+ 
+-    private static String fmtRad(double v) {
+-        double ar = Math.abs(v);
+-        return (ar >= 1.0e6 || (ar > 0.0 && ar < 1.0e-3))
+-                ? String.format(java.util.Locale.ROOT, "%.3e", v)
+-                : String.format(java.util.Locale.ROOT, "%.3f", v);
++    /** Display scale for every radiation number on screen: physics and balance
++     *  stay untouched, values are multiplied at formatting time only (the
++     *  yellow-waste barrel reads 150 instead of 7.5). */
++    public static final double DISPLAY_SCALE = 20.0;
++
++    /** Formats a rad/s (or RAD) value for display: scaled, plain decimals,
++     *  never scientific notation. */
++    public static String fmtRad(double v) {
++        double scaled = v * DISPLAY_SCALE;
++        double ar = Math.abs(scaled);
++        if (ar < 1.0e-12) {
++            return "0";
++        }
++        int decimals;
++        if (ar >= 100.0) {
++            decimals = 1;
++        } else if (ar >= 1.0) {
++            decimals = 2;
++        } else {
++            decimals = (int) Math.ceil(-Math.log10(ar)) + 2;
++            if (decimals > 15) {
++                decimals = 15;
++            }
++        }
++        String s = String.format(java.util.Locale.ROOT, "%." + decimals + "f", scaled);
++        int dot = s.indexOf('.');
++        if (dot >= 0) {
++            int end = s.length();
++            while (end > dot + 1 && s.charAt(end - 1) == '0') {
++                end--;
++            }
++            if (end == dot + 1) {
++                end = dot;
++            }
++            s = s.substring(0, end);
++        }
++        return s;
++    }
++
++    /** Trims trailing zeros of a percent-style number ("0.00" -> "0"). */
++    private static String trimZeros(String s) {
++        int dot = s.indexOf('.');
++        if (dot < 0) {
++            return s;
++        }
++        int end = s.length();
++        while (end > dot + 1 && s.charAt(end - 1) == '0') {
++            end--;
++        }
++        if (end == dot + 1) {
++            end = dot;
++        }
++        return s.substring(0, end);
+     }
+ 
+     public static void printDosimeterData(EntityPlayer player) {
+@@ -179,7 +220,7 @@ public class ContaminationUtil {
+ 		String radsPrefix = getPreffixFromRad(rads);
+ 		
+ 		player.sendMessage(new TextComponentString("===== ☢ ").appendSibling(new TextComponentTranslation("dosimeter.title")).appendSibling(new TextComponentString(" ☢ =====")).setStyle(new Style().setColor(TextFormatting.GOLD)));
+-		player.sendMessage(new TextComponentTranslation("geiger.recievedRad").appendSibling(new TextComponentString(" " + radsPrefix + (limit ? ">" : "") + rads + " RAD/s")).setStyle(new Style().setColor(TextFormatting.YELLOW)));
++		player.sendMessage(new TextComponentTranslation("geiger.recievedRad").appendSibling(new TextComponentString(" " + radsPrefix + (limit ? ">" : "") + fmtRad(rads) + " RAD/s")).setStyle(new Style().setColor(TextFormatting.YELLOW)));
+ 	}
+ 
+ 	public static String getTextColorFromPercent(double percent){
+@@ -280,11 +321,11 @@ public class ContaminationUtil {
+         if (activationRads > 0) {
+             list.add("§a[" + I18nUtil.resolveKey("trait.radioactive") + "]");
+             double rate = com.hbm.handler.radiation.FieldManager.sourceStrength(activationRads / stack.getCount()) / (4.0D * Math.PI);
+-            list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s");
++            list.add(" §e" + Library.roundFloat(rate * DISPLAY_SCALE, 2) + " rad/s");
+ 
+             if (stack.getCount() > 1) {
+                 double stackRate = com.hbm.handler.radiation.FieldManager.sourceStrength(activationRads) / (4.0D * Math.PI);
+-                list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate, 2) + " rad/s");
++                list.add(" §e" + I18nUtil.resolveKey("desc.stack") + " " + Library.roundFloat(stackRate * DISPLAY_SCALE, 2) + " rad/s");
+             }
+         }
+ 
+@@ -292,7 +333,7 @@ public class ContaminationUtil {
+             int level = Math.max(1, Math.min(8, stack.getTagCompound().getInteger(com.hbm.radiation.field.ContaminationField.NBT_KEY)));
+             double rate = com.hbm.radiation.field.ContaminationField.emissionRate(level);
+             list.add("§a[" + I18nUtil.resolveKey("trait.radioactive") + " §c" + level + "§a]");
+-            list.add(" §e" + Library.roundFloat(rate, 2) + " rad/s");
++            list.add(" §e" + Library.roundFloat(rate * DISPLAY_SCALE, 2) + " rad/s");
+         }
+ 	}
+ 
+diff --git a/src/main/resources/assets/hbm/lang/de_de.lang b/src/main/resources/assets/hbm/lang/de_de.lang
+index dacc148bf..7c8f0c041 100644
+--- a/src/main/resources/assets/hbm/lang/de_de.lang
++++ b/src/main/resources/assets/hbm/lang/de_de.lang
+@@ -5263,3 +5263,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
+diff --git a/src/main/resources/assets/hbm/lang/en_us.lang b/src/main/resources/assets/hbm/lang/en_us.lang
+index 4cbc74856..e9fc5581f 100644
+--- a/src/main/resources/assets/hbm/lang/en_us.lang
++++ b/src/main/resources/assets/hbm/lang/en_us.lang
+@@ -8615,3 +8615,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
+diff --git a/src/main/resources/assets/hbm/lang/fr_fr.lang b/src/main/resources/assets/hbm/lang/fr_fr.lang
+index 026c43c89..2158f3351 100644
+--- a/src/main/resources/assets/hbm/lang/fr_fr.lang
++++ b/src/main/resources/assets/hbm/lang/fr_fr.lang
+@@ -5119,3 +5119,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
+diff --git a/src/main/resources/assets/hbm/lang/it_it.lang b/src/main/resources/assets/hbm/lang/it_it.lang
+index 8dd36b437..fd82d6bb1 100644
+--- a/src/main/resources/assets/hbm/lang/it_it.lang
++++ b/src/main/resources/assets/hbm/lang/it_it.lang
+@@ -5025,3 +5025,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
+diff --git a/src/main/resources/assets/hbm/lang/ja_jp.lang b/src/main/resources/assets/hbm/lang/ja_jp.lang
+index c79ff7f7c..aa0afd62a 100644
+--- a/src/main/resources/assets/hbm/lang/ja_jp.lang
++++ b/src/main/resources/assets/hbm/lang/ja_jp.lang
+@@ -8029,3 +8029,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
+diff --git a/src/main/resources/assets/hbm/lang/pl_pl.lang b/src/main/resources/assets/hbm/lang/pl_pl.lang
+index e32831015..56ad6f853 100644
+--- a/src/main/resources/assets/hbm/lang/pl_pl.lang
++++ b/src/main/resources/assets/hbm/lang/pl_pl.lang
+@@ -5063,3 +5063,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
+diff --git a/src/main/resources/assets/hbm/lang/ru_ru.lang b/src/main/resources/assets/hbm/lang/ru_ru.lang
+index 3d687d677..ec00e7c07 100644
+--- a/src/main/resources/assets/hbm/lang/ru_ru.lang
++++ b/src/main/resources/assets/hbm/lang/ru_ru.lang
+@@ -8608,3 +8608,4 @@ geiger.fastNeutrons=Быстрые нейтроны:
+ geiger.slowNeutrons=Медленные нейтроны:
+ geiger.gamma=Гамма:
+ geiger.totalDose=Общая полученная доза:
++geiger.blockEmission=Излучение блока
+diff --git a/src/main/resources/assets/hbm/lang/uk_ua.lang b/src/main/resources/assets/hbm/lang/uk_ua.lang
+index c59c1b4af..09a01a600 100644
+--- a/src/main/resources/assets/hbm/lang/uk_ua.lang
++++ b/src/main/resources/assets/hbm/lang/uk_ua.lang
+@@ -5077,3 +5077,4 @@ geiger.fastNeutrons=Быстрые нейтроны:
+ geiger.slowNeutrons=Медленные нейтроны:
+ geiger.gamma=Гамма:
+ geiger.totalDose=Общая полученная доза:
++geiger.blockEmission=Випромінювання блоку
+diff --git a/src/main/resources/assets/hbm/lang/zh_cn.lang b/src/main/resources/assets/hbm/lang/zh_cn.lang
+index e4bcd70d8..301ebc0ce 100644
+--- a/src/main/resources/assets/hbm/lang/zh_cn.lang
++++ b/src/main/resources/assets/hbm/lang/zh_cn.lang
+@@ -7930,3 +7930,4 @@ geiger.fastNeutrons=Fast neutrons:
+ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
++geiger.blockEmission=Block emission
