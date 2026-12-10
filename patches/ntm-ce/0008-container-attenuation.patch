@@ -1,0 +1,32 @@
+diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+index 7760714df..9476dae81 100644
+--- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
++++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+@@ -437,6 +437,10 @@ public final class FieldManager {
+         }
+     }
+ 
++    /** Emission of items stored inside a container (chest, machine) is slightly
++     *  attenuated by the container itself. */
++    private static final double CONTAINER_FACTOR = 0.9;
++
+     private static double containerStrength(TileEntity te) {
+         double sum = 0.0;
+         IItemHandler handler = te.hasCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
+@@ -446,14 +450,14 @@ public final class FieldManager {
+             for (int slot = 0; slot < handler.getSlots(); slot++) {
+                 sum += stackStrength(handler.getStackInSlot(slot));
+             }
+-            return sum;
++            return sum * CONTAINER_FACTOR;
+         }
+         if (te instanceof IInventory) {
+             IInventory inv = (IInventory) te;
+             for (int slot = 0; slot < inv.getSizeInventory(); slot++) {
+                 sum += stackStrength(inv.getStackInSlot(slot));
+             }
+-            return sum;
++            return sum * CONTAINER_FACTOR;
+         }
+         return sum;
+     }
