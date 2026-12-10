@@ -765,14 +765,14 @@ index f62a3210..6bedfbf7 100644
      }
  }
 diff --git a/src/main/java/com/hbm/radiation/field/RadMaterials.java b/src/main/java/com/hbm/radiation/field/RadMaterials.java
-index e4d6b6f3..95f7c491 100644
+index e4d6b6f3..dda1ff26 100644
 --- a/src/main/java/com/hbm/radiation/field/RadMaterials.java
 +++ b/src/main/java/com/hbm/radiation/field/RadMaterials.java
-@@ -1,93 +1,217 @@
+@@ -1,93 +1,218 @@
  package com.hbm.radiation.field;
  
--import com.hbm.interfaces.IRadResistantBlock;
 +import com.hbm.interfaces.IDoor;
+ import com.hbm.interfaces.IRadResistantBlock;
  import net.minecraft.block.Block;
 +import net.minecraft.block.BlockDoor;
  import net.minecraft.block.material.Material;
