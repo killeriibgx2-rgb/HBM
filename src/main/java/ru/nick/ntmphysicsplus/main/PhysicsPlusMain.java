@@ -3,6 +3,7 @@ package ru.nick.ntmphysicsplus.main;
 import net.minecraft.block.Block;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemBlock;
+import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.event.RegistryEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.Mod.EventHandler;
@@ -13,11 +14,13 @@ import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
 import net.minecraftforge.fml.common.eventhandler.EventPriority;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.network.NetworkRegistry;
+import net.minecraftforge.fml.common.registry.GameRegistry;
 import org.apache.logging.log4j.Logger;
 import ru.nick.ntmphysicsplus.Tags;
 import ru.nick.ntmphysicsplus.block.ModBlocks;
 import ru.nick.ntmphysicsplus.item.ModItems;
 import ru.nick.ntmphysicsplus.net.PhysicsPlusNetwork;
+import ru.nick.ntmphysicsplus.tile.TileHeatSource;
 import ru.nick.ntmphysicsplus.world.ThermalWorldManager;
 
 /**
@@ -42,6 +45,9 @@ public class PhysicsPlusMain {
         logger = event.getModLog();
         PhysicsPlusNetwork.init();
         NetworkRegistry.INSTANCE.registerGuiHandler(instance, new PhysicsPlusGuiHandler());
+        // TileEntity registry mapping: without it, chunk watching crashes with
+        // "class ... is missing a mapping!" when the block is first sent to a player
+        GameRegistry.registerTileEntity(TileHeatSource.class, new ResourceLocation(Tags.MODID, "heat_source"));
         logger.info("{} {} loading", Tags.MODNAME, Tags.VERSION);
     }
 
