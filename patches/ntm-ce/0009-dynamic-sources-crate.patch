@@ -1,5 +1,5 @@
 diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
-index 9476dae81..644230241 100644
+index 9476dae81..66c57530a 100644
 --- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
 +++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
 @@ -113,6 +113,8 @@ public final class FieldManager {
@@ -40,7 +40,7 @@ index 9476dae81..644230241 100644
                  out.addAll(st.transientSources.values());
                  st.snapshot = Collections.unmodifiableList(out);
                  st.snapshotGen = st.gen;
-@@ -331,8 +339,19 @@ public final class FieldManager {
+@@ -331,8 +339,24 @@ public final class FieldManager {
          return RadSource.MIX_DEFAULT;
      }
  
@@ -55,6 +55,11 @@ index 9476dae81..644230241 100644
 +        }
 +    }
 +
++    /** Block position packed into a long key for cross-player scan dedup. */
++    private static long packPos(int x, int y, int z) {
++        return ((x & 0x3FFFFFFL) << 38) | ((y & 0xFFFL) << 26) | (z & 0x3FFFFFFL);
++    }
++
 +    private static ScanResult scanWorld(World world, int phase) {
 +        List<RadSource> blocks = new ArrayList<>();
 +        List<RadSource> dynamic = new ArrayList<>();
@@ -62,18 +67,18 @@ index 9476dae81..644230241 100644
          double limitSq = (double) CONTAINER_RADIUS * CONTAINER_RADIUS;
  
          // entity / tile entity lists are only safe to enumerate on the main
-@@ -372,8 +391,8 @@ public final class FieldManager {
+@@ -372,8 +396,8 @@ public final class FieldManager {
                              cached = sourceStrength(HazardSystem.getRawRadsFromBlock(block));
                              blockCache.put(block, cached);
                          }
 -                        if (cached > 0.0) {
 -                            out.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached, Isotope.CONSTANT, -1,
-+                        if (cached > 0.0 && seenBlocks.add(net.minecraft.util.math.BlockPos.asLong(x, y, z))) {
++                        if (cached > 0.0 && seenBlocks.add(packPos(x, y, z))) {
 +                            blocks.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached, Isotope.CONSTANT, -1,
                                      mixForName(block.getRegistryName() != null
                                              ? block.getRegistryName().getPath() : "")));
                          }
-@@ -386,7 +405,7 @@ public final class FieldManager {
+@@ -386,7 +410,7 @@ public final class FieldManager {
                  if (dx * dx + dy * dy + dz * dz > limitSq) {
                      continue;
                  }
@@ -82,7 +87,7 @@ index 9476dae81..644230241 100644
              }
  
              for (TileEntity te : tes) {
-@@ -397,7 +416,7 @@ public final class FieldManager {
+@@ -397,7 +421,7 @@ public final class FieldManager {
                  }
                  double s0 = containerStrength(te);
                  if (s0 > 0.0) {
@@ -91,7 +96,7 @@ index 9476dae81..644230241 100644
                              s0, Isotope.CONSTANT, -1));
                  }
              }
-@@ -413,14 +432,14 @@ public final class FieldManager {
+@@ -413,14 +437,14 @@ public final class FieldManager {
                  own += stackStrength(stack);
              }
              if (own > 0.0) {
@@ -109,7 +114,7 @@ index 9476dae81..644230241 100644
      }
  
      private static double stackStrength(ItemStack stack) {
-@@ -440,8 +459,12 @@ public final class FieldManager {
+@@ -440,8 +464,12 @@ public final class FieldManager {
      /** Emission of items stored inside a container (chest, machine) is slightly
       *  attenuated by the container itself. */
      private static final double CONTAINER_FACTOR = 0.9;
@@ -122,7 +127,7 @@ index 9476dae81..644230241 100644
          double sum = 0.0;
          IItemHandler handler = te.hasCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
                  ? te.getCapability(CapabilityItemHandler.ITEM_HANDLER_CAPABILITY, null)
-@@ -450,14 +473,14 @@ public final class FieldManager {
+@@ -450,14 +478,14 @@ public final class FieldManager {
              for (int slot = 0; slot < handler.getSlots(); slot++) {
                  sum += stackStrength(handler.getStackInSlot(slot));
              }
