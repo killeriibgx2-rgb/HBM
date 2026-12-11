@@ -32,7 +32,7 @@ def ev(node, env):
     elif isinstance(node,javalang.tree.BinaryOperation):
         a,b=ev(node.operandl,env),ev(node.operandr,env)
         out={'+':lambda:a+b,'-':lambda:a-b,'*':lambda:a*b,'/':lambda:a/b,
-             '<':lambda:a<b,'>=':lambda:a>=b,'||':lambda:bool(a or b)}[node.operator]()
+             '<':lambda:a<b,'==':lambda:a==b,'>=':lambda:a>=b,'||':lambda:bool(a or b)}[node.operator]()
     elif isinstance(node,javalang.tree.MethodInvocation):
         args=[ev(a,env) for a in node.arguments]
         if node.qualifier=='Math': out={'min':min,'max':max,'sqrt':math.sqrt}[node.member](*args)
