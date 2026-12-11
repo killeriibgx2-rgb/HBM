@@ -1,0 +1,364 @@
+diff --git a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+index 882d4f720..f74b9ac69 100644
+--- a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
++++ b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+@@ -171,7 +171,7 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 				}
+ 
+ 				if(!didPlaySound) {
+-					if(MainRegistry.proxy.me() != null && MainRegistry.proxy.me().getDistance(this) < (ticksExisted * 1.5 + 1) * 1.5) {
++					if(MainRegistry.proxy.me() != null && ticksExisted >= 20 && MainRegistry.proxy.me().getDistance(this) <= (ticksExisted - 20) * 2.5D) {
+ 						MainRegistry.proxy.playSoundClient(posX, posY, posZ, HBMSoundHandler.nuclearExplosion, SoundCategory.HOSTILE, 10_000F, 1F);
+ 						didPlaySound = true;
+ 					}
+diff --git a/src/main/java/com/hbm/main/ModEventHandlerClient.java b/src/main/java/com/hbm/main/ModEventHandlerClient.java
+index 55d6d59d6..0994b714d 100644
+--- a/src/main/java/com/hbm/main/ModEventHandlerClient.java
++++ b/src/main/java/com/hbm/main/ModEventHandlerClient.java
+@@ -421,8 +421,27 @@ public class ModEventHandlerClient {
+         }
+     }
+ 
++    @SubscribeEvent
++    public void nuclearSound(net.minecraftforge.client.event.sound.PlaySoundEvent event) {
++        com.hbm.particle.helper.ExplosionFX.gateSound(event);
++    }
++
++    @SubscribeEvent
++    public void nuclearArrival(net.minecraftforge.fml.common.gameevent.TickEvent.ClientTickEvent event) {
++        if (event.phase == net.minecraftforge.fml.common.gameevent.TickEvent.Phase.END)
++            com.hbm.particle.helper.ExplosionFX.tickArrivals();
++    }
++
+     @SubscribeEvent
+     public void cameraSetup(EntityViewRenderEvent.CameraSetup e) {
++        long elapsed = System.currentTimeMillis() - shakeTimestamp;
++        if (elapsed >= 0 && elapsed < shakeDuration && ClientConfig.NUKE_HUD_SHAKE.get()) {
++            float decay = 1F - elapsed / (float) shakeDuration;
++            float strength = 8F * decay * decay;
++            e.setYaw(e.getYaw() + (float) Math.sin(elapsed * 0.071) * strength);
++            e.setPitch(e.getPitch() + (float) Math.sin(elapsed * 0.093 + 1) * strength);
++            e.setRoll(e.getRoll() + (float) Math.sin(elapsed * 0.057) * strength * 0.65F);
++        }
+         RecoilHandler.modifiyCamera(e);
+         JetpackHandler.handleCameraTransform(e);
+     }
+diff --git a/src/main/java/com/hbm/particle/ParticleMukeCloud.java b/src/main/java/com/hbm/particle/ParticleMukeCloud.java
+index 36e40ea02..d64eb222c 100644
+--- a/src/main/java/com/hbm/particle/ParticleMukeCloud.java
++++ b/src/main/java/com/hbm/particle/ParticleMukeCloud.java
+@@ -18,7 +18,7 @@ import org.lwjgl.opengl.GL11;
+ @SideOnly(Side.CLIENT)
+ public class ParticleMukeCloud extends Particle {
+ 
+-    private static final ResourceLocation TEXTURE = new ResourceLocation(Tags.MODID, "textures/particle/explosion.png");
++    private static final ResourceLocation TEXTURE = new ResourceLocation(Tags.MODID, "textures/particle/particle_base.png");
+     private final float friction;
+ 
+     public ParticleMukeCloud(World world, double x, double y, double z, double mx, double my, double mz) {
+@@ -90,36 +90,30 @@ public class ParticleMukeCloud extends Particle {
+         RenderHelper.disableStandardItemLighting();
+ 
+         if (this.particleAge > this.particleMaxAge) this.particleAge = this.particleMaxAge;
+-        int texIndex = this.particleAge * 25 / this.particleMaxAge;
+-        float f0 = 1F / 5F;
+-
+-        float uMin = (texIndex % 5) * f0;
+-        float uMax = uMin + f0;
+-        float vMin = (texIndex / 5) * f0;
+-        float vMax = vMin + f0;
++        float uMin = 0, uMax = 1, vMin = 0, vMax = 1;
+         float pX = (float) (this.prevPosX + (this.posX - this.prevPosX) * partialTicks - Particle.interpPosX);
+         float pY = (float) (this.prevPosY + (this.posY - this.prevPosY) * partialTicks - Particle.interpPosY);
+         float pZ = (float) (this.prevPosZ + (this.posZ - this.prevPosZ) * partialTicks - Particle.interpPosZ);
+ 
+-        this.particleAlpha = 1F;
++        this.particleAlpha = Math.min(1F, (this.particleMaxAge - this.particleAge - partialTicks) / 20F);
+         this.particleScale = 3F;
+         final int j = 240, k = 240;
+         NTMBufferBuilder buf = NTMImmediate.INSTANCE.beginParticlePositionTexColorLmap(GL11.GL_QUADS, 4);
+         float r = 1F, g = 1F, b = 1F, a = this.particleAlpha;
+         float x0 = pX - rotationX * particleScale - rotationXY * particleScale;
+-        float y0 = pY - 1 * particleScale;
++        float y0 = pY - rotationZ * particleScale;
+         float z0 = pZ - rotationYZ * particleScale - rotationXZ * particleScale;
+ 
+         float x1 = pX - rotationX * particleScale + rotationXY * particleScale;
+-        float y1 = pY + 1 * particleScale;
++        float y1 = pY + rotationZ * particleScale;
+         float z1 = pZ - rotationYZ * particleScale + rotationXZ * particleScale;
+ 
+         float x2 = pX + rotationX * particleScale + rotationXY * particleScale;
+-        float y2 = pY + 1 * particleScale;
++        float y2 = pY + rotationZ * particleScale;
+         float z2 = pZ + rotationYZ * particleScale + rotationXZ * particleScale;
+ 
+         float x3 = pX + rotationX * particleScale - rotationXY * particleScale;
+-        float y3 = pY - 1 * particleScale;
++        float y3 = pY - rotationZ * particleScale;
+         float z3 = pZ + rotationYZ * particleScale - rotationXZ * particleScale;
+ 
+         int packedColor = NTMBufferBuilder.packColor(r, g, b, a);
+diff --git a/src/main/java/com/hbm/particle/ParticlePuffShell.java b/src/main/java/com/hbm/particle/ParticlePuffShell.java
+index 5427de67e..6799bc72d 100644
+--- a/src/main/java/com/hbm/particle/ParticlePuffShell.java
++++ b/src/main/java/com/hbm/particle/ParticlePuffShell.java
+@@ -25,14 +25,13 @@ import java.util.Random;
+  * mushroom composite). All the motion is analytic (no per-puff state), so a
+  * whole detonation costs a handful of particles and a few thousand vertices.
+  *
+- * Uses the animated 5x5 explosion.png cloud sheet (boiling frames) — no new
++ * Uses the same full-quad particle_base.png cloud as Torex — no new
+  * textures. NTM Physics+ explosion rework.
+  */
+ @SideOnly(Side.CLIENT)
+ public class ParticlePuffShell extends Particle {
+ 
+-    private static final ResourceLocation TEXTURE = new ResourceLocation(Tags.MODID, "textures/particle/explosion.png");
+-    private static final float FRAME = 1.0F / 5.0F;
++    private static final ResourceLocation TEXTURE = new ResourceLocation(Tags.MODID, "textures/particle/particle_base.png");
+ 
+     public enum Type {
+         /** bright additive light ball, only lives during the flash phase */
+@@ -58,7 +57,7 @@ public class ParticlePuffShell extends Particle {
+     // per-puff static data
+     private final int count;
+     private final float[] pDirX, pDirY, pDirZ;
+-    private final float[] pJitter, pSize, pPhase, pFrame;
++    private final float[] pJitter, pSize, pPhase;
+ 
+     public ParticlePuffShell(World world, double x, double y, double z, Type type, float power, int delay, int life, boolean airBurst) {
+         super(world, x, y, z, 0.0D, 0.0D, 0.0D);
+@@ -80,7 +79,6 @@ public class ParticlePuffShell extends Particle {
+         this.pJitter = new float[count];
+         this.pSize = new float[count];
+         this.pPhase = new float[count];
+-        this.pFrame = new float[count];
+ 
+         Random rand = new Random(world.rand.nextLong() ^ (long) type.ordinal() * 31L);
+         for(int i = 0; i < count; i++) {
+@@ -94,13 +92,12 @@ public class ParticlePuffShell extends Particle {
+             // radial fill per type: fireballs are volumes, domes thick shells
+             switch(type) {
+                 case FIREBALL: pJitter[i] = 0.22F + rand.nextFloat() * 0.78F; break;
+-                case DOME:     pJitter[i] = 0.68F + rand.nextFloat() * 0.40F; break;
++                case DOME:     pJitter[i] = 1.0F; break;
+                 case DUST:     pJitter[i] = 0.78F + rand.nextFloat() * 0.38F; break;
+                 default:       pJitter[i] = 0.72F + rand.nextFloat() * 0.56F; break;
+             }
+             pSize[i] = 0.7F + rand.nextFloat() * 0.6F;
+             pPhase[i] = rand.nextFloat();
+-            pFrame[i] = rand.nextInt(25);
+         }
+     }
+ 
+@@ -204,11 +201,12 @@ public class ParticlePuffShell extends Particle {
+                 break;
+             }
+             case DOME: {
+-                float rad = (1.0F - (float) Math.exp(-0.42F * age)) * power * 1.15F * pJitter[i];
+-                x = pDirX[i] * rad; y = pDirY[i] * rad; z = pDirZ[i] * rad;
+-                size = power * 0.22F * pSize[i] * (0.5F + 0.5F * Math.min(1.0F, age * 0.25F));
++                // Exactly 2.5 blocks/tick = 50 blocks/second, hollow hemisphere.
++                float rad = Math.min(power * 1.15F, age * 2.5F);
++                x = pDirX[i] * rad; y = Math.abs(pDirY[i]) * rad; z = pDirZ[i] * rad;
++                size = Math.max(2.0F, power * 0.065F) * pSize[i];
+                 r = 1.0F; g = 1.0F; b = 1.0F;
+-                alpha = (t < 0.08F ? t / 0.08F : 1.0F - (t - 0.08F) / 0.92F) * 0.58F;
++                alpha = Math.min(1.0F, age / 2.0F) * MathHelper.clamp((life - age) / 12.0F, 0, 1) * 0.9F;
+                 break;
+             }
+             case DUST: {
+@@ -222,23 +220,24 @@ public class ParticlePuffShell extends Particle {
+                 break;
+             }
+             case RINGWALL: {
+-                float ring = (1.0F - (float) Math.exp(-0.16F * age)) * power * 0.8F;
+-                float th = pPhase[i] * (float) (Math.PI * 2.0) + age * 0.004F;
+-                float rr = ring * (0.9F + (pJitter[i] - 1.0F) * 0.4F);
+-                float wallH = power * (0.05F + 0.05F * Math.min(1.0F, t * 2.0F));
+-                x = MathHelper.cos(th) * rr;
+-                y = pDirY[i] * wallH * 0.6F + wallH * 0.55F;    // a wall, biased upward
+-                z = MathHelper.sin(th) * rr;
+-                size = power * 0.17F * pSize[i];
+-                r = 0.85F; g = 0.83F; b = 0.80F;
+-                alpha = (t < 0.1F ? t / 0.1F : 1.0F - (t - 0.1F) / 0.9F) * 0.55F;
++                // Half the puffs form the front; the rest settle behind it.
++                float stop = (i % 2 == 0) ? 1.0F : pJitter[i] * 0.7F;
++                float ring = Math.min(power * 1.15F * stop, age * 2.5F);
++                float th = pPhase[i] * (float) (Math.PI * 2.0);
++                x = MathHelper.cos(th) * ring;
++                z = MathHelper.sin(th) * ring;
++                y = (Math.abs(pDirY[i]) + 0.2F) * power * 0.045F;
++                size = power * 0.10F * pSize[i];
++                r = 0.55F; g = 0.55F; b = 0.55F;
++                // Do not fade during propagation or mushroom life; dissipate last.
++                alpha = Math.min(1.0F, age / 3.0F) * MathHelper.clamp((life - age) / 80.0F, 0, 1) * 0.75F;
+                 break;
+             }
+             case MUSHROOM:
+             default: {
+                 boolean stem = i % 5 < 2;    // 2/5 stem, 3/5 cap
+                 float hMax = airBurst ? power * 0.22F : power * 0.62F;
+-                float H = (1.0F - (float) Math.exp(-age / (airBurst ? 90.0F : 170.0F))) * hMax;
++                float H = (1.0F - (float) Math.exp(-age / (airBurst ? 30.0F : 55.0F))) * hMax;
+                 if(stem) {
+                     float frac = pPhase[i];
+                     x = pDirX[i] * power * 0.09F * pJitter[i];
+@@ -247,7 +246,7 @@ public class ParticlePuffShell extends Particle {
+                     size = power * 0.13F * pSize[i];
+                     r = 0.62F - 0.18F * t; g = 0.55F - 0.16F * t; b = 0.50F - 0.14F * t;
+                 } else {
+-                    float capR = (1.0F - (float) Math.exp(-age / (airBurst ? 120.0F : 220.0F))) * power * (airBurst ? 0.22F : 0.36F);
++                    float capR = (1.0F - (float) Math.exp(-age / (airBurst ? 40.0F : 70.0F))) * power * (airBurst ? 0.22F : 0.36F);
+                     float th = pPhase[i] * (float) (Math.PI * 2.0);
+                     float rr = capR * pJitter[i];
+                     x = MathHelper.cos(th) * rr;
+@@ -280,12 +279,8 @@ public class ParticlePuffShell extends Particle {
+         float y3 = cY - rotationZ * size;
+         float z3 = cZ + rotationYZ * size - rotationXZ * size;
+ 
+-        // animated boiling frame from the 5x5 sheet
+-        int frame = (int) ((pFrame[i] + age * 0.6F) % 25.0F + 25.0F) % 25;
+-        float uMin = (frame % 5) * FRAME;
+-        float uMax = uMin + FRAME;
+-        float vMin = (frame / 5) * FRAME;
+-        float vMax = vMin + FRAME;
++        // One cloud texture, not an animation atlas.
++        float uMin = 0, uMax = 1, vMin = 0, vMax = 1;
+ 
+         int packedColor = NTMBufferBuilder.packColor(r, g, b, alpha);
+         buf.appendParticlePositionTexColorLmapUnchecked(x0, y0, z0, uMax, vMax, packedColor, packedLightmap);
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionCreator.java b/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
+index 612a4b35d..7c58e0abc 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
+@@ -94,7 +94,7 @@ public class ExplosionCreator implements IParticleCreator {
+                     1000F, 0.9F + rand.nextFloat() * 0.2F,
+                     (float) x, (float) y, (float) z);
+ 
+-            Minecraft.getMinecraft().getSoundHandler().playDelayedSound(soundEffect, (int) (dist / speedOfSound));
++            ExplosionFX.queueSound(world, soundEffect);
+         }
+ 
+         // WAVE (NTM Physics+): phased detonation — gated flash, fireball,
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionFX.java b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+index 73751b96a..3bb8482e8 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionFX.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+@@ -31,6 +31,61 @@ import net.minecraftforge.fml.relauncher.SideOnly;
+ @SideOnly(Side.CLIENT)
+ public class ExplosionFX {
+ 
++    private static final java.util.List<Arrival> arrivals = new java.util.ArrayList<>();
++    private static boolean replaying;
++
++    private static class Arrival {
++        final World world;
++        final net.minecraft.client.audio.ISound sound;
++        int ticks;
++        Arrival(World world, net.minecraft.client.audio.ISound sound) {
++            this.world = world;
++            this.sound = sound;
++        }
++    }
++
++    public static void queueSound(World world, net.minecraft.client.audio.ISound sound) {
++        arrivals.add(new Arrival(world, sound));
++    }
++
++    /** Intercept the original small-nuke sound, including server sound packets. */
++    public static void gateSound(net.minecraftforge.client.event.sound.PlaySoundEvent event) {
++        if (event.getSound() != null && event.getSound().getSoundLocation().equals(
++                com.hbm.lib.HBMSoundHandler.nuclearExplosion.getSoundName()))
++            ModEventHandlerClient.shakeTimestamp = System.currentTimeMillis();
++        if (!replaying && event.getSound() != null &&
++                event.getSound().getSoundLocation().equals(com.hbm.lib.HBMSoundHandler.mukeExplosion.getSoundName())) {
++            queueSound(Minecraft.getMinecraft().world, event.getSound());
++            event.setResultSound(null);
++        }
++    }
++
++    public static void tickArrivals() {
++        Minecraft mc = Minecraft.getMinecraft();
++        if (mc.isGamePaused()) return;
++        java.util.Iterator<Arrival> it = arrivals.iterator();
++        while (it.hasNext()) {
++            Arrival a = it.next();
++            if (mc.world == null || mc.world != a.world || mc.player == null) {
++                it.remove();
++                continue;
++            }
++            double radius = Math.max(0, ++a.ticks - FLASH_TICKS) * 2.5D;
++            if (a.ticks >= FLASH_TICKS && mc.player.getDistance(a.sound.getXPosF(), a.sound.getYPosF(), a.sound.getZPosF()) <= radius) {
++                it.remove();
++                ModEventHandlerClient.shakeTimestamp = System.currentTimeMillis();
++                replaying = true;
++                try {
++                    mc.getSoundHandler().playSound(a.sound);
++                } finally {
++                    replaying = false;
++                }
++            } else if (a.ticks > 24000) {
++                it.remove();
++            }
++        }
++    }
++
+     /** flash phase length in ticks — nothing else starts before it ends */
+     public static final int FLASH_TICKS = 20;
+     /** power threshold (blocks) from which the sky/landscape light show runs */
+@@ -76,15 +131,14 @@ public class ExplosionFX {
+         if(withCore) {
+             mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.FIREBALL, power, d, 95, airBurst));
+         }
+-        mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.DOME, power, d, 75, airBurst));
+-        mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.DUST, power, d + 4, 150, airBurst));
++        mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.DOME, power, d, (int) Math.ceil(power * 1.15F / 2.5F) + 12, airBurst));
+ 
+         // ground ring wall: ground bursts right away, air bursts when the wave touches down
+         int ringDelay = airBurst ? d + 8 + (int) (14.0F * Math.max(0.0D, y - world.getHeight((int) Math.floor(x), (int) Math.floor(z))) / power) : d + 6;
+-        mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, world.getHeight((int) Math.floor(x), (int) Math.floor(z)), z, Type.RINGWALL, power, ringDelay, 130, false));
++        mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, world.getHeight((int) Math.floor(x), (int) Math.floor(z)), z, Type.RINGWALL, power, ringDelay, Math.max(405, (int) Math.ceil(power * 1.15F / 2.5F) + 80), false));
+ 
+         if(withCore) {
+-            mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.MUSHROOM, power, d + 25, 850, airBurst));
++            mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.MUSHROOM, power, d + 25, 300, airBurst));
+         }
+ 
+         // soft ground glow under ground bursts (original wave, ground-anchored)
+diff --git a/src/main/java/com/hbm/particle/helper/HbmEffectNT.java b/src/main/java/com/hbm/particle/helper/HbmEffectNT.java
+index 71baf4ad1..7643341b8 100644
+--- a/src/main/java/com/hbm/particle/helper/HbmEffectNT.java
++++ b/src/main/java/com/hbm/particle/helper/HbmEffectNT.java
+@@ -415,9 +415,6 @@ public enum HbmEffectNT {
+             // NTM Physics+: phased detonation (gated flash -> fireball, dome, mushroom)
+             ExplosionFX.compose(world, x, y + 1, z, 50F, true);
+ 
+-            player.hurtTime = 15;
+-            player.maxHurtTime = 15;
+-            player.attackedAtYaw = 0F;
+         });
+         TinyTot.setHandler((world, x, y, z, _) -> {
+             EntityPlayer player = Minecraft.getMinecraft().player;
+diff --git a/src/main/java/com/hbm/render/entity/effect/RenderTorex.java b/src/main/java/com/hbm/render/entity/effect/RenderTorex.java
+index fa9d0d42b..bac8070d4 100644
+--- a/src/main/java/com/hbm/render/entity/effect/RenderTorex.java
++++ b/src/main/java/com/hbm/render/entity/effect/RenderTorex.java
+@@ -204,15 +204,7 @@ public class RenderTorex extends Render<EntityNukeTorex> {
+         }
+ 		if(cloud.flashSeen && cloud.ticksExisted < flashDuration+1) flashWrapper(cloud, partialTicks, flashDuration);
+ 		if(cloud.flashSeen && cloud.ticksExisted < (flashDuration / 10) && System.currentTimeMillis() - ModEventHandlerClient.flashTimestamp > 1_000) ModEventHandlerClient.flashTimestamp = System.currentTimeMillis();
+-		if(cloud.didPlaySound && !cloud.didShake && System.currentTimeMillis() - ModEventHandlerClient.shakeTimestamp > 1_000) {
+-			ModEventHandlerClient.shakeTimestamp = System.currentTimeMillis();
+-			cloud.didShake = true;
+-			EntityPlayer player = MainRegistry.proxy.me();
+-			float dist = player.getDistance(cloud);
+-			player.hurtTime = (100 - (int) dist) > 0 ? (int) ((float) (100 - (int) dist) * 1.5F) : 0;
+-			player.maxHurtTime = (100 - (int) dist) > 0 ? (100 - (int) dist) : 0;
+-			player.attackedAtYaw = 0F;
+-		}
++
+ 
+ 		if(fog)
+ 			GlStateManager.enableFog();
