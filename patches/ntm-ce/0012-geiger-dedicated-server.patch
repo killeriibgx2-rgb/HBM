@@ -1,0 +1,54 @@
+diff --git a/src/main/java/com/hbm/util/ContaminationUtil.java b/src/main/java/com/hbm/util/ContaminationUtil.java
+index 8654db983..6f979ba3e 100644
+--- a/src/main/java/com/hbm/util/ContaminationUtil.java
++++ b/src/main/java/com/hbm/util/ContaminationUtil.java
+@@ -23,6 +23,7 @@ import com.hbm.hazard.type.HazardTypeRadiation;
+ import com.hbm.interfaces.IRadiationImmune;
+ import com.hbm.items.ModItems;
+ import com.hbm.lib.Library;
++import com.hbm.main.MainRegistry;
+ import com.hbm.lib.ModDamageSource;
+ import com.hbm.potion.HbmPotion;
+ import com.hbm.util.Vec3NT;
+@@ -94,7 +95,22 @@ public class ContaminationUtil {
+     }
+ 
+ 	public static void printGeigerData(EntityPlayer player) {
+-        net.minecraft.util.math.RayTraceResult hit = player.rayTrace(8.0D, 1.0F);
++        // Entity.rayTrace is @SideOnly(Side.CLIENT) in 1.12.2: stripped from
++        // the class on a dedicated server (NoSuchMethodError). The mod's own
++        // Library.rayTrace is the server-safe equivalent (same look vector,
++        // same rayTraceBlocks flags) and works on both sides.
++        try {
++            printGeigerData0(player);
++        } catch (Throwable t) {
++            MainRegistry.logger.error("Geiger counter print failed", t);
++            player.sendMessage(new net.minecraft.util.text.TextComponentTranslation("geiger.error",
++                    t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()))
++                    .setStyle(new net.minecraft.util.text.Style().setColor(net.minecraft.util.text.TextFormatting.RED)));
++        }
++    }
++
++    private static void printGeigerData0(EntityPlayer player) {
++        net.minecraft.util.math.RayTraceResult hit = Library.rayTrace(player, 8.0D, 1.0F);
+ 
+         String title = "===== ☢ ";
+         player.sendMessage(new net.minecraft.util.text.TextComponentString(title)
+diff --git a/src/main/resources/assets/hbm/lang/en_us.lang b/src/main/resources/assets/hbm/lang/en_us.lang
+index e9fc5581f..1f3123083 100644
+--- a/src/main/resources/assets/hbm/lang/en_us.lang
++++ b/src/main/resources/assets/hbm/lang/en_us.lang
+@@ -8616,3 +8616,4 @@ geiger.slowNeutrons=Slow neutrons:
+ geiger.gamma=Gamma:
+ geiger.totalDose=Total dose received:
+ geiger.blockEmission=Block emission
++geiger.error=§cGeiger error: %s
+diff --git a/src/main/resources/assets/hbm/lang/ru_ru.lang b/src/main/resources/assets/hbm/lang/ru_ru.lang
+index ec00e7c07..458c6a03a 100644
+--- a/src/main/resources/assets/hbm/lang/ru_ru.lang
++++ b/src/main/resources/assets/hbm/lang/ru_ru.lang
+@@ -8609,3 +8609,4 @@ geiger.slowNeutrons=Медленные нейтроны:
+ geiger.gamma=Гамма:
+ geiger.totalDose=Общая полученная доза:
+ geiger.blockEmission=Излучение блока
++geiger.error=§cОшибка гейгера: %s
