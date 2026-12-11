@@ -1,0 +1,396 @@
+diff --git a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+index 43d18ceba..3895029ca 100644
+--- a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
++++ b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+@@ -58,6 +58,8 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 	public double lastSpawnY = -1;
+ 	public ArrayList<Cloudlet> cloudlets = new ArrayList<>();
+ 	public int lastRenderSortTick = Integer.MIN_VALUE;
++	/** Client-side flag: spherical shock FX spawned for this torex (NTM Physics+). */
++	public boolean fxSpawned;
+ 	public int maxAge = 1000;
+ 	public float humidity = -1;
+ 
+diff --git a/src/main/java/com/hbm/particle/ParticleCondensationDome.java b/src/main/java/com/hbm/particle/ParticleCondensationDome.java
+new file mode 100644
+index 000000000..6c49dff0d
+--- /dev/null
++++ b/src/main/java/com/hbm/particle/ParticleCondensationDome.java
+@@ -0,0 +1,130 @@
++package com.hbm.particle;
++
++import com.hbm.Tags;
++import com.hbm.render.util.NTMBufferBuilder;
++import com.hbm.render.util.NTMImmediate;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.particle.Particle;
++import net.minecraft.client.renderer.BufferBuilder;
++import net.minecraft.client.renderer.GlStateManager;
++import net.minecraft.client.renderer.RenderHelper;
++import net.minecraft.entity.Entity;
++import net.minecraft.util.ResourceLocation;
++import net.minecraft.world.World;
++import net.minecraftforge.fml.relauncher.Side;
++import net.minecraftforge.fml.relauncher.SideOnly;
++import org.lwjgl.opengl.GL11;
++
++/**
++ * Condensation dome (Wilson cloud): a soft white ball that blooms behind the
++ * shock front and dissipates, the classic "compressed air" ring of a large
++ * detonation. Three crossed soft-blob quads (fog.png) read as a ball; the
++ * terrain clips the lower half for ground bursts, giving a dome.
++ *
++ * Client-side only, no new textures.
++ */
++@SideOnly(Side.CLIENT)
++public class ParticleCondensationDome extends Particle {
++
++    private static final ResourceLocation TEXTURE = new ResourceLocation(Tags.MODID, "textures/particle/fog.png");
++
++    private final float maxRadius;
++    private final float delay;    // ticks before the dome blooms
++    private final float bloom;    // ticks to reach max radius
++    private final float yaw;
++    private final float peakAlpha;
++
++    /**
++     * @param maxRadius     final radius in blocks
++     * @param delayTicks    lag behind the shock front
++     * @param bloomTicks    growth time once visible
++     * @param fadeTicks     total extra lifetime after the bloom
++     * @param peakAlpha     peak opacity (keep low, this is a veil not a wall)
++     */
++    public ParticleCondensationDome(World world, double x, double y, double z, float maxRadius, int delayTicks, int bloomTicks, int fadeTicks, float peakAlpha) {
++        super(world, x, y, z, 0.0D, 0.0D, 0.0D);
++        this.maxRadius = maxRadius;
++        this.delay = Math.max(0, delayTicks);
++        this.bloom = Math.max(1, bloomTicks);
++        this.particleMaxAge = (int) this.delay + (int) this.bloom + Math.max(1, fadeTicks);
++        this.particleGravity = 0.0F;
++        this.canCollide = false;
++        this.particleRed = this.particleGreen = this.particleBlue = 1.0F;
++        this.particleAlpha = 0.0F;
++        this.setSize(0.2F, 0.2F);
++        this.yaw = world.rand.nextFloat() * 360.0F;
++        this.peakAlpha = peakAlpha;
++    }
++
++    @Override
++    public void renderParticle(BufferBuilder ignoredBuffer, Entity entityIn, float partialTicks, float rotationX, float rotationZ, float rotationYZ, float rotationXY, float rotationXZ) {
++        float age = this.particleAge + partialTicks;
++        if(age < this.delay) return;
++
++        Minecraft.getMinecraft().renderEngine.bindTexture(TEXTURE);
++
++        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
++        GlStateManager.disableLighting();
++        GlStateManager.enableBlend();
++        GlStateManager.alphaFunc(GL11.GL_GREATER, 0);
++        GlStateManager.depthMask(false);
++        // plain alpha, not additive: the veil has to stay pale white, not glow
++        GlStateManager.blendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
++        GlStateManager.disableCull();
++        RenderHelper.disableStandardItemLighting();
++
++        boolean fog = GL11.glIsEnabled(GL11.GL_FOG);
++        if(fog) GlStateManager.disableFog();
++
++        float t = (age - this.delay) / this.bloom;
++        if(t > 1.0F) t = 1.0F;
++        // quick bloom, slow decay
++        float radius = (1.0F - (float) Math.exp(-3.0F * t)) * this.maxRadius;
++        float decay = (age - this.delay - this.bloom) / (this.particleMaxAge - this.delay - this.bloom);
++        if(decay < 0) decay = 0;
++        this.particleAlpha = this.peakAlpha * (1.0F - decay);
++
++        float pX = (float) (this.prevPosX + (this.posX - this.prevPosX) * partialTicks - Particle.interpPosX);
++        float pY = (float) (this.prevPosY + (this.posY - this.prevPosY) * partialTicks - Particle.interpPosY);
++        float pZ = (float) (this.prevPosZ + (this.posZ - this.prevPosZ) * partialTicks - Particle.interpPosZ);
++
++        double rad = Math.toRadians(this.yaw);
++        float cy = (float) Math.cos(rad), sy = (float) Math.sin(rad);
++
++        float[] uX = { cy, -sy, cy };
++        float[] uZ = { sy, cy, -sy };
++        float[] vX = { 0, 0, -sy };
++        float[] vY = { 1, 1, 0 };
++        float[] vZ = { 0, 0, cy };
++
++        final int j = 240;
++        final int k = 240;
++        NTMBufferBuilder buf = NTMImmediate.INSTANCE.beginParticlePositionTexColorLmap(GL11.GL_QUADS, 3 * 4);
++        int packedColor = NTMBufferBuilder.packColor(1F, 1F, 1F, this.particleAlpha);
++        int packedLightmap = NTMBufferBuilder.packLightmap(j, k);
++
++        for(int i = 0; i < 3; i++) {
++            float ux = uX[i] * radius, uz = uZ[i] * radius;
++            float vx = vX[i] * radius, vy = vY[i] * radius, vz = vZ[i] * radius;
++
++            buf.appendParticlePositionTexColorLmapUnchecked(pX - ux - vx, pY - vy, pZ - uz - vz, 1, 1, packedColor, packedLightmap);
++            buf.appendParticlePositionTexColorLmapUnchecked(pX - ux + vx, pY + vy, pZ - uz + vz, 1, 0, packedColor, packedLightmap);
++            buf.appendParticlePositionTexColorLmapUnchecked(pX + ux + vx, pY + vy, pZ + uz + vz, 0, 0, packedColor, packedLightmap);
++            buf.appendParticlePositionTexColorLmapUnchecked(pX + ux - vx, pY - vy, pZ + uz - vz, 0, 1, packedColor, packedLightmap);
++        }
++        NTMImmediate.INSTANCE.draw();
++
++        // Restore GL state
++        GlStateManager.doPolygonOffset(0, 0);
++        GlStateManager.enableCull();
++        GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
++        GlStateManager.enableLighting();
++        if(fog) GlStateManager.enableFog();
++        GlStateManager.depthMask(true);
++    }
++
++    @Override
++    public int getFXLayer() {
++        return 3;
++    }
++}
+diff --git a/src/main/java/com/hbm/particle/ParticleShockSphere.java b/src/main/java/com/hbm/particle/ParticleShockSphere.java
+new file mode 100644
+index 000000000..ec2cee5af
+--- /dev/null
++++ b/src/main/java/com/hbm/particle/ParticleShockSphere.java
+@@ -0,0 +1,149 @@
++package com.hbm.particle;
++
++import com.hbm.Tags;
++import com.hbm.render.util.NTMBufferBuilder;
++import com.hbm.render.util.NTMImmediate;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.particle.Particle;
++import net.minecraft.client.renderer.BufferBuilder;
++import net.minecraft.client.renderer.GlStateManager;
++import net.minecraft.client.renderer.RenderHelper;
++import net.minecraft.entity.Entity;
++import net.minecraft.util.ResourceLocation;
++import net.minecraft.world.World;
++import net.minecraftforge.fml.relauncher.Side;
++import net.minecraftforge.fml.relauncher.SideOnly;
++import org.lwjgl.opengl.GL11;
++
++/**
++ * Expanding spherical shockwave, rendered as three world-aligned ring quads
++ * (classic cheap "wireframe sphere" trick). Centred on the burst point: for
++ * ground bursts the terrain clips the lower half, reading as a dome; for air
++ * bursts the full sphere is visible and a delayed ground ring is spawned at
++ * the point where the wavefront touches down.
++ *
++ * Client-side only, no new textures: uses vortex_beam_circle_2.png (ring).
++ */
++@SideOnly(Side.CLIENT)
++public class ParticleShockSphere extends Particle {
++
++    private static final ResourceLocation TEXTURE = new ResourceLocation(Tags.MODID, "textures/particle/vortex_beam_circle_2.png");
++
++    private final float maxRadius;
++    private final float duration; // ticks to reach ~95% of maxRadius
++    private final float yaw;      // ring trio roll, for visual variety
++    private final float groundY;
++    private boolean groundWaveDone;
++    private final boolean groundWave;
++    private final float waveScale;
++
++    /**
++     * @param maxRadius      final radius in blocks
++     * @param durationTicks  expansion time, alpha fades over the same window
++     * @param groundWave     spawn a delayed ground ring on touchdown (air bursts)
++     */
++    public ParticleShockSphere(World world, double x, double y, double z, float maxRadius, int durationTicks, boolean groundWave) {
++        super(world, x, y, z, 0.0D, 0.0D, 0.0D);
++        this.maxRadius = maxRadius;
++        this.duration = Math.max(1, durationTicks);
++        this.particleMaxAge = (int) this.duration + 10;
++        this.particleGravity = 0.0F;
++        this.canCollide = false;
++        this.particleRed = this.particleGreen = this.particleBlue = 1.0F;
++        this.particleAlpha = 1.0F;
++        this.setSize(0.2F, 0.2F);
++        this.yaw = world.rand.nextFloat() * 360.0F;
++        this.groundY = world.getHeight((int) Math.floor(x), (int) Math.floor(z));
++        this.groundWave = groundWave && (y - this.groundY) > 2.5D;
++        this.waveScale = maxRadius * 0.8F;
++    }
++
++    private float growth(float age) {
++        // fast push, decelerating like a real blast front (same shape as ParticleMukeWave)
++        return (1.0F - (float) Math.exp(age * (-3.091F / this.duration))) * this.maxRadius;
++    }
++
++    @Override
++    public void onUpdate() {
++        super.onUpdate();
++
++        if(groundWave && !groundWaveDone) {
++            float radius = growth(this.particleAge);
++            if(this.posY - this.groundY <= radius) {
++                groundWaveDone = true;
++                ParticleMukeWave wave = new ParticleMukeWave(this.world, this.posX, this.groundY, this.posZ);
++                wave.setup(this.waveScale, (int) (25F * this.waveScale / 45F));
++                Minecraft.getMinecraft().effectRenderer.addEffect(wave);
++            }
++        }
++    }
++
++    @Override
++    public void renderParticle(BufferBuilder ignoredBuffer, Entity entityIn, float partialTicks, float rotationX, float rotationZ, float rotationYZ, float rotationXY, float rotationXZ) {
++        Minecraft.getMinecraft().renderEngine.bindTexture(TEXTURE);
++
++        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
++        GlStateManager.disableLighting();
++        GlStateManager.enableBlend();
++        GlStateManager.alphaFunc(GL11.GL_GREATER, 0);
++        GlStateManager.depthMask(false);
++        GlStateManager.blendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE);
++        GlStateManager.disableCull();
++        RenderHelper.disableStandardItemLighting();
++
++        boolean fog = GL11.glIsEnabled(GL11.GL_FOG);
++        if(fog) GlStateManager.disableFog();
++
++        float age = this.particleAge + partialTicks;
++        this.particleAlpha = 1.0F - (age / (float) this.particleMaxAge);
++        float radius = growth(age);
++
++        float pX = (float) (this.prevPosX + (this.posX - this.prevPosX) * partialTicks - Particle.interpPosX);
++        float pY = (float) (this.prevPosY + (this.posY - this.prevPosY) * partialTicks - Particle.interpPosY);
++        float pZ = (float) (this.prevPosZ + (this.posZ - this.prevPosZ) * partialTicks - Particle.interpPosZ);
++
++        // ring trio basis, rolled by yaw so copies of the effect don't line up
++        double rad = Math.toRadians(this.yaw);
++        float cy = (float) Math.cos(rad), sy = (float) Math.sin(rad);
++
++        // u/v pairs for the three world-aligned ring planes:
++        // two rotated horizontal axes (uH1, uH2) + vertical; planes =
++        // uH1 x vertical, uH2 x vertical, uH1 x uH2 (horizontal ring)
++        float[] uX = { cy, -sy, cy };
++        float[] uY = { 0, 0, 0 };
++        float[] uZ = { sy, cy, -sy };
++        float[] vX = { 0, 0, -sy };
++        float[] vY = { 1, 1, 0 };
++        float[] vZ = { 0, 0, cy };
++
++        final int j = 240;
++        final int k = 240;
++        NTMBufferBuilder buf = NTMImmediate.INSTANCE.beginParticlePositionTexColorLmap(GL11.GL_QUADS, 3 * 4);
++        int packedColor = NTMBufferBuilder.packColor(1F, 1F, 1F, this.particleAlpha);
++        int packedLightmap = NTMBufferBuilder.packLightmap(j, k);
++
++        for(int i = 0; i < 3; i++) {
++            float ux = uX[i] * radius, uy = uY[i] * radius, uz = uZ[i] * radius;
++            float vx = vX[i] * radius, vy = vY[i] * radius, vz = vZ[i] * radius;
++
++            buf.appendParticlePositionTexColorLmapUnchecked(pX - ux - vx, pY - uy - vy, pZ - uz - vz, 1, 1, packedColor, packedLightmap);
++            buf.appendParticlePositionTexColorLmapUnchecked(pX - ux + vx, pY - uy + vy, pZ - uz + vz, 1, 0, packedColor, packedLightmap);
++            buf.appendParticlePositionTexColorLmapUnchecked(pX + ux + vx, pY + uy + vy, pZ + uz + vz, 0, 0, packedColor, packedLightmap);
++            buf.appendParticlePositionTexColorLmapUnchecked(pX + ux - vx, pY + uy - vy, pZ + uz - vz, 0, 1, packedColor, packedLightmap);
++        }
++        NTMImmediate.INSTANCE.draw();
++
++        // Restore GL state
++        GlStateManager.doPolygonOffset(0, 0);
++        GlStateManager.enableCull();
++        GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
++        GlStateManager.enableLighting();
++        if(fog) GlStateManager.enableFog();
++        GlStateManager.depthMask(true);
++    }
++
++    @Override
++    public int getFXLayer() {
++        return 3;
++    }
++}
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionCreator.java b/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
+index 01f720e3f..3d7632ef8 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
+@@ -2,9 +2,13 @@ package com.hbm.particle.helper;
+ 
+ import com.hbm.interfaces.Untested;
+ import com.hbm.lib.HBMSoundHandler;
++import com.hbm.particle.ParticleCondensationDome;
+ import com.hbm.particle.ParticleDebris;
++import com.hbm.particle.ParticleMukeCloud;
++import com.hbm.particle.ParticleMukeFlash;
+ import com.hbm.particle.ParticleMukeWave;
+ import com.hbm.particle.ParticleRocketFlame;
++import com.hbm.particle.ParticleShockSphere;
+ import com.hbm.util.Vec3NT;
+ import com.hbm.wiaj.WorldInAJar;
+ import net.minecraft.block.state.IBlockState;
+@@ -103,6 +107,21 @@ public class ExplosionCreator implements IParticleCreator {
+         wave.setup(waveScale, (int) (25F * waveScale / 45));
+         Minecraft.getMinecraft().effectRenderer.addEffect(wave);
+ 
++        // SPHERICAL SHOCK FRONT + CONDENSATION DOME + FLASH (NTM Physics+)
++        Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleShockSphere(world, x, y + 2, z, waveScale * 0.55F, 40, true));
++        Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleCondensationDome(world, x, y + 2, z, waveScale * 0.4F, 5, 30, 50, 0.28F));
++        Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleMukeFlash(world, x, y + 2, z, false));
++
++        // DUST SKIRT
++        for(int i = 0; i < 20; i++) {
++            double a = rand.nextDouble() * Math.PI * 2;
++            double r = 3 + rand.nextDouble() * 5;
++            double dx = x + Math.cos(a) * r;
++            double dz = z + Math.sin(a) * r;
++            double dy = world.getHeight((int) Math.floor(dx), (int) Math.floor(dz)) + 0.5D;
++            Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleMukeCloud(world, dx, dy, dz, Math.cos(a) * 0.3, 0.07 + rand.nextDouble() * 0.06, Math.sin(a) * 0.3));
++        }
++
+         // SMOKE PLUME
+         for (int i = 0; i < cloudCount; i++) {
+             ParticleRocketFlame fx = new ParticleRocketFlame(world, x, y, z).setScale(cloudScale);
+diff --git a/src/main/java/com/hbm/particle/helper/HbmEffectNT.java b/src/main/java/com/hbm/particle/helper/HbmEffectNT.java
+index 1062f47ff..6e3570556 100644
+--- a/src/main/java/com/hbm/particle/helper/HbmEffectNT.java
++++ b/src/main/java/com/hbm/particle/helper/HbmEffectNT.java
+@@ -418,6 +418,20 @@ public enum HbmEffectNT {
+             Minecraft.getMinecraft().effectRenderer.addEffect(wave);
+             Minecraft.getMinecraft().effectRenderer.addEffect(flash);
+ 
++            // spherical shock front + condensation dome (NTM Physics+)
++            Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleShockSphere(world, x, y + 2, z, 24F, 35, true));
++            Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleCondensationDome(world, x, y + 2, z, 16F, 4, 30, 45, 0.3F));
++
++            // dust skirt rolling out along the ground
++            for(int i = 0; i < 16; i++) {
++                double a = world.rand.nextDouble() * Math.PI * 2;
++                double r = 2 + world.rand.nextDouble() * 3;
++                double dx = x + Math.cos(a) * r;
++                double dz = z + Math.sin(a) * r;
++                double dy = world.getHeight((int) Math.floor(dx), (int) Math.floor(dz)) + 0.5D;
++                Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleMukeCloud(world, dx, dy, dz, Math.cos(a) * 0.25, 0.06 + world.rand.nextDouble() * 0.05, Math.sin(a) * 0.25));
++            }
++
+             player.hurtTime = 15;
+             player.maxHurtTime = 15;
+             player.attackedAtYaw = 0F;
+diff --git a/src/main/java/com/hbm/render/entity/effect/RenderTorex.java b/src/main/java/com/hbm/render/entity/effect/RenderTorex.java
+index efa03c178..5539673bd 100644
+--- a/src/main/java/com/hbm/render/entity/effect/RenderTorex.java
++++ b/src/main/java/com/hbm/render/entity/effect/RenderTorex.java
+@@ -9,6 +9,8 @@ import com.hbm.interfaces.AutoRegister;
+ import com.hbm.main.ClientProxy;
+ import com.hbm.main.MainRegistry;
+ import com.hbm.main.ModEventHandlerClient;
++import com.hbm.particle.ParticleCondensationDome;
++import com.hbm.particle.ParticleShockSphere;
+ import com.hbm.render.InstancedBillboardBatch;
+ import com.hbm.render.util.NTMBufferBuilder;
+ import com.hbm.render.util.NTMImmediate;
+@@ -168,6 +170,13 @@ public class RenderTorex extends Render<EntityNukeTorex> {
+ 		float flashDuration = scale * flashBaseDuration;
+ 		float flareDuration = scale * flareBaseDuration;
+ 
++		// spherical shock front + condensation dome (NTM Physics+), spawned once
++		if(!cloud.fxSpawned && cloud.ticksExisted >= 2) {
++			cloud.fxSpawned = true;
++			Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleShockSphere(cloud.world, cloud.posX, cloud.posY, cloud.posZ, 35F * scale, 60, true));
++			Minecraft.getMinecraft().effectRenderer.addEffect(new ParticleCondensationDome(cloud.world, cloud.posX, cloud.posY, cloud.posZ, 22F * scale, 6, 40, 70, 0.25F));
++		}
++
+ 		GlStateManager.pushMatrix();
+ 		GlStateManager.translate(x, y, z);
+ 
