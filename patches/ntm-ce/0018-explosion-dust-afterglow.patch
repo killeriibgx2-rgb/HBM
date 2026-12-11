@@ -1,0 +1,502 @@
+diff --git a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+index 461e8b0f4..98f3ece1e 100644
+--- a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
++++ b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+@@ -117,7 +117,7 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 	@Override
+ 	public void onUpdate() {
+         if (!world.isRemote && ticksExisted == 1)
+-            com.hbm.handler.ExplosionAtmosphere.announce(world, posX, posY, posZ);
++            com.hbm.handler.ExplosionAtmosphere.announce(world, posX, posY, posZ, maxAge, 45F * (float) getScale());
+ 
+ 		if(world.isRemote) {
+ 			
+@@ -151,7 +151,7 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 			double range = (torusWidth - rollerSize) * 0.5;
+ 			double simSpeed = getSimulationSpeed();
+ 			int lifetime = Math.min((this.ticksExisted * this.ticksExisted) + 200, maxAge - this.ticksExisted + 200);
+-			int toSpawn = ticksExisted >= maxAge ? 0 : (int) (0.6 * Math.min(Math.max(0, maxCloudlets-cloudlets.size()), Math.ceil(10 * simSpeed * simSpeed * Math.min(1, 1200/(double)lifetime))));
++			int toSpawn = ticksExisted >= maxAge || (airBurst && ticksExisted >= 800) ? 0 : (int) (0.6 * Math.min(Math.max(0, maxCloudlets-cloudlets.size()), Math.ceil(10 * simSpeed * simSpeed * Math.min(1, 1200/(double)lifetime))));
+ 			
+ 
+ 			for(int i = 0; i < toSpawn; i++) {
+@@ -224,7 +224,8 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 			convectionHeight = coreHeight + rollerSize;
+ 			
+ 			int maxHeat = (int) (50 * s * s);
+-			heat = maxHeat - Math.pow((maxHeat * this.ticksExisted) / maxAge, 0.6);
++			heat = Math.max(0.001, maxHeat - Math.pow((maxHeat * this.ticksExisted) / maxAge, 0.6));
++            if (airBurst) heat = Math.max(0.001, heat * com.hbm.util.ExplosionVisualMath.clamp((800 - ticksExisted) / 160D));
+ 		}
+ 		
+ 		if(!world.isRemote && this.ticksExisted > Math.max(maxAge, 3200)) {
+@@ -233,13 +234,15 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 	}
+ 
+ 	public void spawnCondensationClouds(int age, float humidity, int height, int count, int spreadAngle, double s, double cs){
+-		if((posY + age) > height) {
++        // A high-altitude charge must not put its condensation bands below the origin.
++        height = Math.max(height, (int) Math.ceil(posY + (height == firstCondenseHeight ? 20 : 40)));
++		if(age > 0 && Math.abs(height - posY) <= age) {
+ 			
+ 			for(int i = 0; i < (int)(5 * humidity * count/(double)spreadAngle); i++) {
+ 				for(int j = 1; j < spreadAngle; j++) {
+-					float angle = (float) (Math.PI * 2 * rand.nextDouble());
++					float angle = (float) (Math.PI * 2 * (i + 0.5) / Math.max(1, (int)(5 * humidity * count/(double)spreadAngle)) + age * 2.3999632297);
+ 					Vec3NT vec = Vec3NT.createVectorHelper(0, age, 0);
+-					vec.rotateRollSelf((float)Math.acos((height-posY)/(age))+(float)Math.toRadians(humidity*humidity*90*j*(0.1*rand.nextDouble()-0.05)));
++					vec.rotateRollSelf((float)Math.acos(MathHelper.clamp((height-posY)/(age), -1D, 1D))+(float)Math.toRadians(humidity*humidity*90*j*(0.1*rand.nextDouble()-0.05)));
+ 					vec.rotateYawSelf(angle);
+ 					Cloudlet cloud = new Cloudlet(posX + vec.x, posY + vec.y, posZ + vec.z, angle, 0, 1200, TorexType.CONDENSATION);
+ 					cloud.setScale(3F * (float) (cs * s), 4F * (float) (cs * s));
+diff --git a/src/main/java/com/hbm/handler/ExplosionAtmosphere.java b/src/main/java/com/hbm/handler/ExplosionAtmosphere.java
+index 9c75bd93e..f74f6c0e5 100644
+--- a/src/main/java/com/hbm/handler/ExplosionAtmosphere.java
++++ b/src/main/java/com/hbm/handler/ExplosionAtmosphere.java
+@@ -17,10 +17,20 @@ public final class ExplosionAtmosphere {
+     private ExplosionAtmosphere() { }
+ 
+     public static void announce(World world, double x, double y, double z) {
+-        if (world.isRemote || y - world.getHeight((int) Math.floor(x), (int) Math.floor(z)) < 30) return;
++        announce(world, x, y, z, 325, 100F);
++    }
++
++    public static void announce(World world, double x, double y, double z, int coreTicks, float power) {
++        if (world.isRemote) return;
++        boolean air = com.hbm.util.ExplosionVisualMath.isAirBurst(y,
++                world.getHeight((int) Math.floor(x), (int) Math.floor(z)));
+         NBTTagCompound event = new NBTTagCompound();
+         event.setDouble("x", x); event.setDouble("y", y); event.setDouble("z", z);
+         event.setLong("start", world.getTotalWorldTime());
++        event.setBoolean("air", air);
++        event.setDouble("layer", air ? y : y + 80);
++        event.setInteger("core", air ? 800 : coreTicks);
++        event.setFloat("power", power);
+         List<NBTTagCompound> events = ACTIVE.computeIfAbsent(world, w -> new ArrayList<>());
+         // Many simultaneous warheads share a bounded atmospheric event list.
+         if (events.size() >= 32) events.remove(0);
+@@ -39,7 +49,7 @@ public final class ExplosionAtmosphere {
+         if (world.isRemote || event.phase != TickEvent.Phase.END) return;
+         List<NBTTagCompound> events = ACTIVE.get(world);
+         if (events == null) return;
+-        events.removeIf(e -> world.getTotalWorldTime() - e.getLong("start") > 3600);
++        events.removeIf(e -> world.getTotalWorldTime() - e.getLong("start") > Math.max(12000, e.getInteger("core") + 200));
+         // Refresh also reaches joining/respawning players, without restarting the effect.
+         if (world.getTotalWorldTime() % 40 == 0) for (NBTTagCompound e : events) send(world, e);
+         if (events.isEmpty()) ACTIVE.remove(world);
+diff --git a/src/main/java/com/hbm/main/ModEventHandlerClient.java b/src/main/java/com/hbm/main/ModEventHandlerClient.java
+index 53ccc72fd..fcea1cceb 100644
+--- a/src/main/java/com/hbm/main/ModEventHandlerClient.java
++++ b/src/main/java/com/hbm/main/ModEventHandlerClient.java
+@@ -292,7 +292,7 @@ public class ModEventHandlerClient {
+                 veilPreviousSky = null;
+             }
+             if (mc.world != null) {
+-                float cover = com.hbm.particle.helper.ExplosionVeil.strength(mc.world);
++                float cover = com.hbm.particle.helper.ExplosionVeil.sky(mc.world);
+                 if (cover > 0 && !veilOwnsSky) {
+                     veilPreviousSky = mc.world.provider.getSkyRenderer();
+                     veilOwnsSky = true;
+@@ -306,14 +306,14 @@ public class ModEventHandlerClient {
+         }
+ 
+         if (event.phase == Phase.START && (GeneralConfig.enableSkyboxes ||
+-                com.hbm.particle.helper.ExplosionVeil.strength(mc.world) > 0)) {
++                com.hbm.particle.helper.ExplosionVeil.sky(mc.world) > 0)) {
+ 
+             World world = mc.world;
+             if (world == null) return;
+             IRenderHandler sky = world.provider.getSkyRenderer();
+ 
+-            if ((world.provider instanceof WorldProviderSurface || com.hbm.particle.helper.ExplosionVeil.strength(world) > 0) &&
+-                    (ImpactWorldHandler.getDustForClient(world) > 0 || ImpactWorldHandler.getFireForClient(world) > 0)) {
++            if ((world.provider instanceof WorldProviderSurface || com.hbm.particle.helper.ExplosionVeil.sky(world) > 0) &&
++                    (ImpactWorldHandler.getDustForClient(world) > 0 || ImpactWorldHandler.getFireForClient(world) > 0 || com.hbm.particle.helper.ExplosionVeil.sky(world) > 0)) {
+                 if (!(sky instanceof RenderNTMSkyboxImpact)) {
+                     world.provider.setSkyRenderer(new RenderNTMSkyboxImpact());
+                 }
+@@ -473,6 +473,7 @@ public class ModEventHandlerClient {
+ 
+     @SubscribeEvent(priority = EventPriority.LOWEST)
+     public void renderWorld(RenderWorldLastEvent evt) {
++        com.hbm.render.world.RenderExplosionDust.render(evt.getPartialTicks());
+         Clock.update();
+         HbmShaderManager2.createInvMVP();
+         GlStateManager.enableDepth();
+diff --git a/src/main/java/com/hbm/mixin/MixinRenderGlobal.java b/src/main/java/com/hbm/mixin/MixinRenderGlobal.java
+index 2bb4229d0..922fdf46c 100644
+--- a/src/main/java/com/hbm/mixin/MixinRenderGlobal.java
++++ b/src/main/java/com/hbm/mixin/MixinRenderGlobal.java
+@@ -20,6 +20,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+ @Mixin(RenderGlobal.class)
+ public abstract class MixinRenderGlobal {
+ 
++    @Inject(method = "renderClouds", at = @At("HEAD"), cancellable = true)
++    private void hbm$hideExplosionClouds(float partialTicks, int pass, double x, double y, double z, CallbackInfo ci) {
++        if (com.hbm.particle.helper.ExplosionVeil.sky(net.minecraft.client.Minecraft.getMinecraft().world) > 0.01F)
++            ci.cancel();
++    }
++
+     @Unique
+     private int hbm$currentRenderFrame;
+ 
+diff --git a/src/main/java/com/hbm/particle/ParticlePuffShell.java b/src/main/java/com/hbm/particle/ParticlePuffShell.java
+index f8d6e4491..3dea7e4bb 100644
+--- a/src/main/java/com/hbm/particle/ParticlePuffShell.java
++++ b/src/main/java/com/hbm/particle/ParticlePuffShell.java
+@@ -99,6 +99,13 @@ public class ParticlePuffShell extends Particle {
+             }
+             pSize[i] = 0.7F + rand.nextFloat() * 0.6F;
+             pPhase[i] = rand.nextFloat();
++            // Opposite pairs have the same radius: no apparent sideways drift of a ring/wake.
++            if ((type == Type.TRAIL || type == Type.RINGWALL) && i % 2 == 1) {
++                pPhase[i] = (pPhase[i-1] + 0.5F) % 1F;
++                pDirY[i] = pDirY[i-1];
++                pJitter[i] = pJitter[i-1];
++                pSize[i] = pSize[i-1];
++            }
+         }
+     }
+ 
+@@ -224,7 +231,7 @@ public class ParticlePuffShell extends Particle {
+             case TRAIL:
+             case RINGWALL: {
+                 // Half the puffs form the front; the rest settle behind it.
+-                float stop = type == Type.TRAIL ? pPhase[i] : ((i % 2 == 0) ? 1.0F : pJitter[i] * 0.7F);
++                float stop = type == Type.TRAIL ? (pDirY[i] + 1F) * 0.5F : ((i % 4 < 2) ? 1.0F : pJitter[i] * 0.7F);
+                 float ring = age * 1.5F * stop;
+                 float th = pPhase[i] * (float) (Math.PI * 2.0);
+                 x = MathHelper.cos(th) * ring;
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionFX.java b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+index 92ced29a7..a63dbc478 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionFX.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+@@ -128,8 +128,8 @@ public class ExplosionFX {
+         // ---- phase 1: everything else starts right after the flash ----
+         int d = FLASH_TICKS;
+ 
+-        if(withCore) {
+-            mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.FIREBALL, power, d, 95, airBurst));
++        if(withCore && !airBurst) {
++            mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.FIREBALL, power, d, 325, false));
+         }
+         mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.DOME, power, d, 1200, airBurst));
+ 
+@@ -137,9 +137,9 @@ public class ExplosionFX {
+         int ringDelay = airBurst ? d + 8 + (int) (14.0F * Math.max(0.0D, y - world.getHeight((int) Math.floor(x), (int) Math.floor(z))) / power) : d + 6;
+         // Torex retains its original terrain-following SHOCK cloudlets.
+         // Only the small/medium composer needs a separate rolling dust front.
+-        mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, airBurst ? y : world.getHeight((int) Math.floor(x), (int) Math.floor(z)), z, withCore ? Type.RINGWALL : Type.TRAIL, power, ringDelay, 3000, airBurst));
++        if (withCore) mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, airBurst ? y : world.getHeight((int) Math.floor(x), (int) Math.floor(z)), z, Type.RINGWALL, power, ringDelay, airBurst ? 3600 : 1200, airBurst));
+ 
+-        if(withCore) {
++        if(withCore && !airBurst) {
+             mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.MUSHROOM, power, d + 25, 300, airBurst));
+         }
+ 
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionVeil.java b/src/main/java/com/hbm/particle/helper/ExplosionVeil.java
+index 32d9c4e9c..703563058 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionVeil.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionVeil.java
+@@ -25,20 +25,56 @@ public final class ExplosionVeil {
+         if (current != world) { EVENTS.clear(); current = world; }
+     }
+ 
+-    public static float strength(World world) {
++    /** Snapshot: renderer must not iterate the live list while packet refreshes arrive. */
++    public static List<NBTTagCompound> events(World world) {
+         reset(world);
++        if (world == null) return java.util.Collections.emptyList();
++        EVENTS.removeIf(e -> world.getTotalWorldTime() - e.getLong("start") > Math.max(12000, e.getInteger("core") + 200));
++        return new ArrayList<>(EVENTS);
++    }
++
++    public static double layer(NBTTagCompound e, double age) {
++        double settling = 20 * com.hbm.util.ExplosionVisualMath.clamp(age / com.hbm.util.ExplosionVisualMath.dustTicks(e.getBoolean("air")));
++        double rising = e.getBoolean("air") ? 0 : 60 * (1 - com.hbm.util.ExplosionVisualMath.clamp(age / 200));
++        return e.getDouble("layer") - settling - rising;
++    }
++
++    public static float strength(World world) { return envelope(world, false); }
++    public static float orange(World world) { return envelope(world, true); }
++    public static float sky(World world) { return Math.max(strength(world), orange(world)); }
++
++    private static float envelope(World world, boolean orange) {
+         Minecraft mc = Minecraft.getMinecraft();
+-        if (world == null || mc.player == null) return 0;
++        if (world == null || mc.player == null) { reset(world); return 0; }
+         float result = 0;
+-        Iterator<NBTTagCompound> iterator = EVENTS.iterator();
+-        while (iterator.hasNext()) {
+-            NBTTagCompound e = iterator.next();
++        for (NBTTagCompound e : events(world)) {
+             double age = world.getTotalWorldTime() - e.getLong("start");
+-            if (age > 3600) { iterator.remove(); continue; }
+             double dx = mc.player.posX - e.getDouble("x"), dz = mc.player.posZ - e.getDouble("z");
+-            double distance = Math.sqrt(dx * dx + dz * dz);
+-            result = Math.max(result, com.hbm.util.ExplosionVisualMath.coverage(
+-                    age, distance, mc.player.posY, e.getDouble("y")));
++            double d = Math.sqrt(dx * dx + dz * dz);
++            float v = orange ? com.hbm.util.ExplosionVisualMath.orange(age, d, mc.player.posY, layer(e, age), e.getBoolean("air"))
++                    : com.hbm.util.ExplosionVisualMath.dust(age, d, mc.player.posY, layer(e, age), e.getBoolean("air"));
++            result = Math.max(result, v);
++        }
++        return result;
++    }
++
++    public static net.minecraft.util.math.Vec3d tint(World world, net.minecraft.util.math.Vec3d color) {
++        float a = orange(world) * (1F - strength(world));
++        return new net.minecraft.util.math.Vec3d(color.x * (1-a) + a,
++                color.y * (1-a) + a * .26, color.z * (1-a) + a * .025);
++    }
++
++    /** Broad local illumination while the core/mushroom is alive, independent of dust. */
++    public static float light(World world) {
++        Minecraft mc = Minecraft.getMinecraft();
++        if (world == null || mc.player == null) return 0;
++        float result = 0;
++        for (NBTTagCompound e : events(world)) {
++            double age = world.getTotalWorldTime() - e.getLong("start");
++            double distance = mc.player.getDistance(e.getDouble("x"), e.getDouble("y"), e.getDouble("z"));
++            double radius = Math.max(600, e.getFloat("power") * 8);
++            result = Math.max(result, (float) (com.hbm.util.ExplosionVisualMath.clamp((e.getInteger("core") - age) / 100D)
++                    * com.hbm.util.ExplosionVisualMath.clamp(1 - distance / radius)));
+         }
+         return result;
+     }
+diff --git a/src/main/java/com/hbm/render/world/RenderExplosionDust.java b/src/main/java/com/hbm/render/world/RenderExplosionDust.java
+new file mode 100644
+index 000000000..72b1ea495
+--- /dev/null
++++ b/src/main/java/com/hbm/render/world/RenderExplosionDust.java
+@@ -0,0 +1,101 @@
++package com.hbm.render.world;
++
++import com.hbm.particle.helper.ExplosionVeil;
++import com.hbm.render.util.NTMBufferBuilder;
++import com.hbm.render.util.NTMImmediate;
++import com.hbm.util.ExplosionVisualMath;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.ActiveRenderInfo;
++import net.minecraft.client.renderer.GlStateManager;
++import net.minecraft.entity.Entity;
++import net.minecraft.nbt.NBTTagCompound;
++import net.minecraft.util.ResourceLocation;
++import net.minecraft.util.math.BlockPos;
++import org.lwjgl.opengl.GL11;
++import java.util.List;
++
++/** Bounded, world-space dust field. Cells are world-locked, not attached to the player's head. */
++public final class RenderExplosionDust {
++    private static final ResourceLocation CLOUD = new ResourceLocation("hbm", "textures/particle/particle_base.png");
++    private RenderExplosionDust() { }
++
++    public static void render(float partialTicks) {
++        Minecraft mc = Minecraft.getMinecraft();
++        Entity camera = mc.getRenderViewEntity();
++        if (mc.world == null || camera == null) return;
++        List<NBTTagCompound> events = ExplosionVeil.events(mc.world);
++        if (events.isEmpty()) return;
++        events.sort((a,b) -> Double.compare(camera.getDistanceSq(a.getDouble("x"), a.getDouble("y"), a.getDouble("z")),
++                camera.getDistanceSq(b.getDouble("x"), b.getDouble("y"), b.getDouble("z"))));
++        double cx = camera.lastTickPosX + (camera.posX-camera.lastTickPosX)*partialTicks;
++        double cy = camera.lastTickPosY + (camera.posY-camera.lastTickPosY)*partialTicks;
++        double cz = camera.lastTickPosZ + (camera.posZ-camera.lastTickPosZ)*partialTicks;
++        boolean fog = GL11.glIsEnabled(GL11.GL_FOG);
++        boolean light = GL11.glIsEnabled(GL11.GL_LIGHTING);
++        boolean cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
++        GlStateManager.disableFog(); GlStateManager.disableLighting(); GlStateManager.disableCull();
++        GlStateManager.enableBlend(); GlStateManager.tryBlendFuncSeparate(770,771,1,0);
++        GlStateManager.alphaFunc(GL11.GL_GREATER,0.001F); GlStateManager.depthMask(false);
++        mc.getTextureManager().bindTexture(CLOUD);
++        mc.entityRenderer.enableLightmap();
++        int range = Math.max(6, Math.min(14, mc.gameSettings.renderDistanceChunks / 2 + 2));
++        int cells = (range*2+1)*(range*2+1);
++        NTMBufferBuilder buf = NTMImmediate.INSTANCE.beginParticlePositionTexColorLmap(GL11.GL_QUADS,
++                Math.min(4,events.size())*(cells*2+64)*4);
++        for (int k=0;k<Math.min(4,events.size());k++) {
++            NBTTagCompound e=events.get(k);
++            double age=mc.world.getTotalWorldTime()+partialTicks-e.getLong("start");
++            if (age<0) continue;
++            double layer=ExplosionVeil.layer(e,age);
++            int gx=(int)Math.floor(cx/48), gz=(int)Math.floor(cz/48);
++            for(int x=gx-range;x<=gx+range;x++) for(int z=gz-range;z<=gz+range;z++) {
++                double px=x*48D, pz=z*48D;
++                double dx=px-e.getDouble("x"), dz=pz-e.getDouble("z");
++                double radius=Math.sqrt(dx*dx+dz*dz);
++                float density=ExplosionVisualMath.dust(age,radius,layer-8,layer,e.getBoolean("air"));
++                if(density<=0) continue;
++                // Radial drift, independent of the grid's angular distribution.
++                double cycle=((age*1.2 + ((x*73428767L ^ z*912931L) & 1023)) % 48) / 48;
++                double drift=48*cycle;
++                density *= (float)(0.5 + 0.5*Math.sin(cycle*Math.PI));
++                if(radius>0) { px+=dx/radius*drift; pz+=dz/radius*drift; }
++                float heat=e.getBoolean("air") ? ExplosionVisualMath.heat(age,radius,e.getInteger("core")) : 0;
++                float fade=(float)ExplosionVisualMath.clamp((range*48-Math.max(Math.abs(px-cx),Math.abs(pz-cz)))/96);
++                puff(buf,px-cx,layer-cy+5*Math.sin(x*7.1+z*3.7+age*.01),pz-cz,52,
++                        .12F+.88F*heat,.12F+.3F*heat,.12F-.08F*heat,density*fade*.9F);
++                // A separate surface copy; height queries never load absent chunks.
++                BlockPos at=new BlockPos((int)Math.floor(px),0,(int)Math.floor(pz));
++                if(mc.world.isBlockLoaded(at)) {
++                    double ground=mc.world.getHeight(at).getY();
++                    puff(buf,px-cx,ground-cy+4,pz-cz,38,.22F,.22F,.22F,density*fade*.9F);
++                }
++            }
++            // Small, genuinely spherical-looking core: symmetric Fibonacci shell, both viewpoints.
++            if(e.getBoolean("air")) {
++                float hot=ExplosionVisualMath.heat(age,0,e.getInteger("core"));
++                for(int i=0;i<64 && hot>0;i++) {
++                    double u=1-2*(i+.5)/64, angle=i*2.399963229728653;
++                    double h=Math.sqrt(1-u*u), radius=Math.max(5,Math.min(18,e.getFloat("power")*.12));
++                    puff(buf,e.getDouble("x")-cx+Math.cos(angle)*h*radius,e.getDouble("y")-cy+u*radius,
++                            e.getDouble("z")-cz+Math.sin(angle)*h*radius,(float)radius*.45F,1,.5F,.08F,hot*.9F);
++                }
++            }
++        }
++        NTMImmediate.INSTANCE.draw();
++        mc.entityRenderer.disableLightmap();
++        GlStateManager.depthMask(true); GlStateManager.alphaFunc(GL11.GL_GREATER,.1F);
++        GlStateManager.disableBlend(); GlStateManager.color(1,1,1,1);
++        if(fog)GlStateManager.enableFog(); if(light)GlStateManager.enableLighting(); if(cull)GlStateManager.enableCull();
++    }
++
++    private static void puff(NTMBufferBuilder b,double x,double y,double z,float size,float r,float g,float blue,float alpha) {
++        float rx=ActiveRenderInfo.getRotationX()*size, rz=ActiveRenderInfo.getRotationZ()*size;
++        float ryz=ActiveRenderInfo.getRotationYZ()*size, rxy=ActiveRenderInfo.getRotationXY()*size, rxz=ActiveRenderInfo.getRotationXZ()*size;
++        int color=NTMBufferBuilder.packColor(r,g,blue,alpha), lm=NTMBufferBuilder.packLightmap(240,240);
++        float px=(float)x, py=(float)y, pz=(float)z;
++        b.appendParticlePositionTexColorLmapUnchecked(px-rx-rxy,py-rz,pz-ryz-rxz,1,1,color,lm);
++        b.appendParticlePositionTexColorLmapUnchecked(px-rx+rxy,py+rz,pz-ryz+rxz,1,0,color,lm);
++        b.appendParticlePositionTexColorLmapUnchecked(px+rx+rxy,py+rz,pz+ryz+rxz,0,0,color,lm);
++        b.appendParticlePositionTexColorLmapUnchecked(px+rx-rxy,py-rz,pz+ryz-rxz,0,1,color,lm);
++    }
++}
+diff --git a/src/main/java/com/hbm/render/world/RenderExplosionVeil.java b/src/main/java/com/hbm/render/world/RenderExplosionVeil.java
+index 0c94a679a..63e0fc1d8 100644
+--- a/src/main/java/com/hbm/render/world/RenderExplosionVeil.java
++++ b/src/main/java/com/hbm/render/world/RenderExplosionVeil.java
+@@ -15,7 +15,8 @@ public final class RenderExplosionVeil {
+     private RenderExplosionVeil() { }
+ 
+     public static void render(WorldClient world, Minecraft mc) {
+-        float cover = ExplosionVeil.strength(world);
++        float cover = ExplosionVeil.sky(world);
++        float orange = ExplosionVeil.orange(world) * (1F - ExplosionVeil.strength(world));
+         if (cover <= 0) return;
+         boolean fog = GL11.glIsEnabled(GL11.GL_FOG);
+         boolean cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+@@ -28,7 +29,7 @@ public final class RenderExplosionVeil {
+         GlStateManager.color(0, 0, 0, cover);
+         // Enclose the sky, including the horizon. Depth writes stay off: terrain and lamps remain visible.
+         NTMBufferBuilder b = NTMImmediate.INSTANCE.beginPositionColorQuads(6);
+-        int black = NTMBufferBuilder.packColor(0F, 0F, 0F, cover);
++        int black = NTMBufferBuilder.packColor(orange, orange * 0.26F, orange * 0.025F, cover);
+         float s = 90;
+         b.appendPositionColorQuadUnchecked(-s,s,-s, s,s,-s, s,s,s, -s,s,s, black);
+         b.appendPositionColorQuadUnchecked(-s,-s,-s, -s,-s,s, s,-s,s, s,-s,-s, black);
+@@ -38,21 +39,6 @@ public final class RenderExplosionVeil {
+         b.appendPositionColorQuadUnchecked(s,-s,-s, s,-s,s, s,s,s, s,s,-s, black);
+         NTMImmediate.INSTANCE.draw();
+         GlStateManager.enableTexture2D();
+-        mc.getTextureManager().bindTexture(CLOUD);
+-        // World-locked overlapping clumps. Recycled cells enter outside view, never at the player.
+-        double drift = world.getTotalWorldTime() * 0.015;
+-        double offsetX = mc.player.posX * 0.025 + drift;
+-        double offsetZ = mc.player.posZ * 0.025;
+-        float fx = (float) (offsetX - Math.floor(offsetX / 20) * 20);
+-        float fz = (float) (offsetZ - Math.floor(offsetZ / 20) * 20);
+-        GlStateManager.color(0.045F, 0.045F, 0.045F, cover * 0.85F);
+-        b = NTMImmediate.INSTANCE.beginPositionTexQuads(225);
+-        for (int x = -7; x <= 7; x++) for (int z = -7; z <= 7; z++) {
+-            float px = x * 20 - fx, pz = z * 20 - fz;
+-            b.appendPositionTexQuadUnchecked(px-25,35,pz-25,0,0, px+25,35,pz-25,1,0,
+-                    px+25,35,pz+25,1,1, px-25,35,pz+25,0,1);
+-        }
+-        NTMImmediate.INSTANCE.draw();
+         GlStateManager.color(1, 1, 1, 1);
+         GlStateManager.disableBlend();
+         GlStateManager.depthMask(true);
+diff --git a/src/main/java/com/hbm/util/ExplosionVisualMath.java b/src/main/java/com/hbm/util/ExplosionVisualMath.java
+index 5fb578a94..b0a9caff0 100644
+--- a/src/main/java/com/hbm/util/ExplosionVisualMath.java
++++ b/src/main/java/com/hbm/util/ExplosionVisualMath.java
+@@ -1,16 +1,32 @@
+ package com.hbm.util;
+ 
+-/** Pure visual timing, shared by the server event and the client renderer. */
++/** Pure timing and spatial envelopes; ticks are simulation time, not render frames. */
+ public final class ExplosionVisualMath {
+     public static final int VEIL_TICKS = 3600;
++    public static final int AFTERGLOW_TICKS = 2400;
+     private ExplosionVisualMath() { }
+     public static boolean isAirBurst(double height, double ground) { return height - ground >= 30D; }
++    public static double arrival(double distance) {
++        return 20 + Math.min(distance / 2.5, 240 + Math.sqrt(distance) * 0.5);
++    }
++    public static double clamp(double value) { return Math.max(0, Math.min(1, value)); }
++    public static int dustTicks(boolean air) { return air ? VEIL_TICKS : 1200; }
+     public static float coverage(double age, double distance, double playerY, double layerY) {
+-        if (age < 0 || age >= VEIL_TICKS) return 0;
+-        double arrival = 20 + Math.min(distance / 2.5, 240 + Math.sqrt(distance) * 0.5);
+-        double cover = Math.min(1, Math.max(0, (age - arrival) / 40));
+-        double fade = Math.min(1, Math.max(0, (VEIL_TICKS - age) / 1200));
+-        double below = Math.min(1, Math.max(0, (layerY + 12 - playerY) / 12));
+-        return (float) (cover * fade * below);
++        return dust(age, distance, playerY, layerY, true);
++    }
++    public static float dust(double age, double distance, double playerY, double layerY, boolean air) {
++        double local = age - arrival(distance);
++        int duration = dustTicks(air);
++        return (float) (clamp(local / 40) * clamp((duration - local) / (air ? 1200D : 400D))
++                * clamp((layerY + 8 - playerY) / 8));
++    }
++    public static float orange(double age, double distance, double playerY, double layerY, boolean air) {
++        double local = age - arrival(distance) - dustTicks(air);
++        // Cross-fade during the last ten seconds of dust, then retain orange for two minutes.
++        return (float) (clamp((local + 200) / 200) * clamp((AFTERGLOW_TICKS - local) / 400)
++                * clamp((layerY + 8 - playerY) / 8));
++    }
++    public static float heat(double age, double radius, int burnTicks) {
++        return (float) (clamp((burnTicks - age) / 160) * clamp((200 - radius) / 100));
+     }
+ }
+diff --git a/src/main/java/com/hbm/world/WorldProviderNTM.java b/src/main/java/com/hbm/world/WorldProviderNTM.java
+index 52d2f09b7..e868bdb39 100644
+--- a/src/main/java/com/hbm/world/WorldProviderNTM.java
++++ b/src/main/java/com/hbm/world/WorldProviderNTM.java
+@@ -51,7 +51,7 @@ public class WorldProviderNTM extends WorldProviderSurface {
+     @SideOnly(Side.CLIENT)
+     public float getSunBrightness(float partialTicks) {
+         float dust = MainRegistry.proxy.getImpactDust(world);
+-        return super.getSunBrightness(partialTicks) * (1.0F - dust);
++        return Math.max(super.getSunBrightness(partialTicks) * (1.0F - dust), com.hbm.particle.helper.ExplosionVeil.light(world));
+     }
+ 
+     @Override
+@@ -65,7 +65,7 @@ public class WorldProviderNTM extends WorldProviderSurface {
+     @Override
+     public float getSunBrightnessFactor(float partialTicks) {
+         float dust = MainRegistry.proxy.getImpactDust(world);
+-        return super.getSunBrightnessFactor(partialTicks) * (1.0F - dust);
++        return world.isRemote ? Math.max(super.getSunBrightnessFactor(partialTicks) * (1.0F - dust), com.hbm.particle.helper.ExplosionVeil.light(world)) : super.getSunBrightnessFactor(partialTicks) * (1.0F - dust);
+     }
+ 
+     @Override
+@@ -80,7 +80,7 @@ public class WorldProviderNTM extends WorldProviderSurface {
+         float blue = (float) fog.z * (1.0F - dust);
+         float scale = fire > 0.0F ? Math.max(1.0F - dust * 2.0F, 0.0F) : (1.0F - dust);
+ 
+-        return new Vec3d(red * scale, green * scale, blue * scale);
++        return com.hbm.particle.helper.ExplosionVeil.tint(world, new Vec3d(red * scale, green * scale, blue * scale));
+     }
+ 
+     @Override
+@@ -109,7 +109,7 @@ public class WorldProviderNTM extends WorldProviderSurface {
+         }
+ 
+         float scale = fire + (1.0F - dust);
+-        return new Vec3d(red * scale, green * scale, blue * scale);
++        return com.hbm.particle.helper.ExplosionVeil.tint(world, new Vec3d(red * scale, green * scale, blue * scale));
+     }
+ 
+     @Override
