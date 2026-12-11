@@ -37,7 +37,7 @@ def ev(node, env):
         args=[ev(a,env) for a in node.arguments]
         if node.qualifier=='Math': out={'min':min,'max':max,'sqrt':math.sqrt}[node.member](*args)
         else:
-            assert not node.qualifier
+            assert node.qualifier in ("", "ExplosionVisualMath", "ExplosionDustMotion")
             out=call(node.member,*args)
     elif isinstance(node,javalang.tree.Cast): out=ev(node.expression,env)
     else: raise ValueError(node)
