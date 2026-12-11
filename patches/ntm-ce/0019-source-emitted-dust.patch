@@ -1,0 +1,198 @@
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionFX.java b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+index a63dbc478..3712cbb75 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionFX.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+@@ -133,11 +133,7 @@ public class ExplosionFX {
+         }
+         mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.DOME, power, d, 1200, airBurst));
+ 
+-        // ground ring wall: ground bursts right away, air bursts when the wave touches down
+-        int ringDelay = airBurst ? d + 8 + (int) (14.0F * Math.max(0.0D, y - world.getHeight((int) Math.floor(x), (int) Math.floor(z))) / power) : d + 6;
+-        // Torex retains its original terrain-following SHOCK cloudlets.
+-        // Only the small/medium composer needs a separate rolling dust front.
+-        if (withCore) mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, airBurst ? y : world.getHeight((int) Math.floor(x), (int) Math.floor(z)), z, Type.RINGWALL, power, ringDelay, airBurst ? 3600 : 1200, airBurst));
++        // Added surface dust removed: retain the original CE wave/Torex SHOCK front only.
+ 
+         if(withCore && !airBurst) {
+             mc.effectRenderer.addEffect(new ParticlePuffShell(world, x, y, z, Type.MUSHROOM, power, d + 25, 300, airBurst));
+diff --git a/src/main/java/com/hbm/render/world/RenderExplosionDust.java b/src/main/java/com/hbm/render/world/RenderExplosionDust.java
+index 72b1ea495..ac1e70387 100644
+--- a/src/main/java/com/hbm/render/world/RenderExplosionDust.java
++++ b/src/main/java/com/hbm/render/world/RenderExplosionDust.java
+@@ -4,17 +4,17 @@ import com.hbm.particle.helper.ExplosionVeil;
+ import com.hbm.render.util.NTMBufferBuilder;
+ import com.hbm.render.util.NTMImmediate;
+ import com.hbm.util.ExplosionVisualMath;
++import com.hbm.util.ExplosionDustMotion;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.renderer.ActiveRenderInfo;
+ import net.minecraft.client.renderer.GlStateManager;
+ import net.minecraft.entity.Entity;
+ import net.minecraft.nbt.NBTTagCompound;
+ import net.minecraft.util.ResourceLocation;
+-import net.minecraft.util.math.BlockPos;
+ import org.lwjgl.opengl.GL11;
+ import java.util.List;
+ 
+-/** Bounded, world-space dust field. Cells are world-locked, not attached to the player's head. */
++/** Actual source-emitted cloud trajectories, reconstructed analytically without growing particle lists. */
+ public final class RenderExplosionDust {
+     private static final ResourceLocation CLOUD = new ResourceLocation("hbm", "textures/particle/particle_base.png");
+     private RenderExplosionDust() { }
+@@ -24,6 +24,10 @@ public final class RenderExplosionDust {
+         Entity camera = mc.getRenderViewEntity();
+         if (mc.world == null || camera == null) return;
+         List<NBTTagCompound> events = ExplosionVeil.events(mc.world);
++        events.removeIf(e -> {
++            double age=mc.world.getTotalWorldTime()+partialTicks-e.getLong("start");
++            return age<0 || age>=ExplosionVisualMath.dustTicks(e.getBoolean("air"));
++        });
+         if (events.isEmpty()) return;
+         events.sort((a,b) -> Double.compare(camera.getDistanceSq(a.getDouble("x"), a.getDouble("y"), a.getDouble("z")),
+                 camera.getDistanceSq(b.getDouble("x"), b.getDouble("y"), b.getDouble("z"))));
+@@ -36,58 +40,82 @@ public final class RenderExplosionDust {
+         GlStateManager.disableFog(); GlStateManager.disableLighting(); GlStateManager.disableCull();
+         GlStateManager.enableBlend(); GlStateManager.tryBlendFuncSeparate(770,771,1,0);
+         GlStateManager.alphaFunc(GL11.GL_GREATER,0.001F); GlStateManager.depthMask(false);
++        GlStateManager.enableTexture2D();
+         mc.getTextureManager().bindTexture(CLOUD);
+         mc.entityRenderer.enableLightmap();
+-        int range = Math.max(6, Math.min(14, mc.gameSettings.renderDistanceChunks / 2 + 2));
+-        int cells = (range*2+1)*(range*2+1);
+-        NTMBufferBuilder buf = NTMImmediate.INSTANCE.beginParticlePositionTexColorLmap(GL11.GL_QUADS,
+-                Math.min(4,events.size())*(cells*2+64)*4);
++        Batch batch = new Batch();
++        double view = Math.max(128, mc.gameSettings.renderDistanceChunks * 16D + 32);
+         for (int k=0;k<Math.min(4,events.size());k++) {
+             NBTTagCompound e=events.get(k);
+             double age=mc.world.getTotalWorldTime()+partialTicks-e.getLong("start");
+             if (age<0) continue;
+-            double layer=ExplosionVeil.layer(e,age);
+-            int gx=(int)Math.floor(cx/48), gz=(int)Math.floor(cz/48);
+-            for(int x=gx-range;x<=gx+range;x++) for(int z=gz-range;z<=gz+range;z++) {
+-                double px=x*48D, pz=z*48D;
+-                double dx=px-e.getDouble("x"), dz=pz-e.getDouble("z");
+-                double radius=Math.sqrt(dx*dx+dz*dz);
+-                float density=ExplosionVisualMath.dust(age,radius,layer-8,layer,e.getBoolean("air"));
+-                if(density<=0) continue;
+-                // Radial drift, independent of the grid's angular distribution.
+-                double cycle=((age*1.2 + ((x*73428767L ^ z*912931L) & 1023)) % 48) / 48;
+-                double drift=48*cycle;
+-                density *= (float)(0.5 + 0.5*Math.sin(cycle*Math.PI));
+-                if(radius>0) { px+=dx/radius*drift; pz+=dz/radius*drift; }
+-                float heat=e.getBoolean("air") ? ExplosionVisualMath.heat(age,radius,e.getInteger("core")) : 0;
+-                float fade=(float)ExplosionVisualMath.clamp((range*48-Math.max(Math.abs(px-cx),Math.abs(pz-cz)))/96);
+-                puff(buf,px-cx,layer-cy+5*Math.sin(x*7.1+z*3.7+age*.01),pz-cz,52,
+-                        .12F+.88F*heat,.12F+.3F*heat,.12F-.08F*heat,density*fade*.9F);
+-                // A separate surface copy; height queries never load absent chunks.
+-                BlockPos at=new BlockPos((int)Math.floor(px),0,(int)Math.floor(pz));
+-                if(mc.world.isBlockLoaded(at)) {
+-                    double ground=mc.world.getHeight(at).getY();
+-                    puff(buf,px-cx,ground-cy+4,pz-cz,38,.22F,.22F,.22F,density*fade*.9F);
+-                }
++            boolean air=e.getBoolean("air");
++            int burn=e.getInteger("core");
++            int emissionTicks=air ? 800 : Math.min(800,burn);
++            int life=ExplosionVisualMath.dustTicks(air);
++            if(age>=life) continue;
++            int last=(int)Math.min(emissionTicks, Math.floor(age));
++            int first=Math.max(0,(int)Math.floor(age-life));
++            int seed=Long.hashCode(Double.doubleToLongBits(e.getDouble("x")) ^
++                    Long.rotateLeft(Double.doubleToLongBits(e.getDouble("z")),17) ^ e.getLong("start"));
++            for(int born=first;born<last;born++) for(int slot=0;slot<ExplosionDustMotion.EMISSIONS_PER_TICK;slot++) {
++                int id=born*ExplosionDustMotion.EMISSIONS_PER_TICK+slot;
++                if(id>=ExplosionDustMotion.MAX_PUFFS) break;
++                double puffAge=age-born;
++                double sample=ExplosionDustMotion.unit(seed ^ id);
++                double radius=ExplosionDustMotion.radius(puffAge,ExplosionDustMotion.speed(sample));
++                double angle=(slot+.5)*Math.PI*2/ExplosionDustMotion.EMISSIONS_PER_TICK + born*2.399963229728653;
++                double px=e.getDouble("x")+Math.cos(angle)*radius;
++                double pz=e.getDouble("z")+Math.sin(angle)*radius;
++                double dx=px-cx, dz=pz-cz;
++                if(Math.abs(dx)>view || Math.abs(dz)>view) continue;
++                double vertical=ExplosionDustMotion.unit(seed ^ id ^ 0x13579bdf);
++                double py=e.getDouble("y")+(air ? 0 : 80*ExplosionVisualMath.clamp(puffAge/200))
++                        +(vertical-.5)*Math.min(20,puffAge*.12)
++                        +Math.sin(puffAge*.025+vertical*6.28)*2-Math.max(0,puffAge-400)*.005;
++                double distance=Math.sqrt(dx*dx+(py-cy)*(py-cy)+dz*dz);
++                if(distance>view) continue;
++                float alpha=ExplosionDustMotion.opacity(puffAge,life-born)
++                        *(float)ExplosionVisualMath.clamp((view-distance)/48);
++                if(alpha<=.002F) continue;
++                float heat=air ? ExplosionVisualMath.heat(age,radius,burn) : 0;
++                float size=ExplosionDustMotion.halfSize(ExplosionDustMotion.unit(seed ^ id ^ 0x2468ace));
++                batch.add(dx,py-cy,dz,size,.24F+.76F*heat,.24F+.22F*heat,.24F-.18F*heat,alpha*.9F);
+             }
+-            // Small, genuinely spherical-looking core: symmetric Fibonacci shell, both viewpoints.
+-            if(e.getBoolean("air")) {
+-                float hot=ExplosionVisualMath.heat(age,0,e.getInteger("core"));
++            // The small core remains separate from the emitted dust and its lifetime.
++            if(air) {
++                float hot=ExplosionVisualMath.heat(age,0,burn);
+                 for(int i=0;i<64 && hot>0;i++) {
+                     double u=1-2*(i+.5)/64, angle=i*2.399963229728653;
+                     double h=Math.sqrt(1-u*u), radius=Math.max(5,Math.min(18,e.getFloat("power")*.12));
+-                    puff(buf,e.getDouble("x")-cx+Math.cos(angle)*h*radius,e.getDouble("y")-cy+u*radius,
++                    batch.add(e.getDouble("x")-cx+Math.cos(angle)*h*radius,e.getDouble("y")-cy+u*radius,
+                             e.getDouble("z")-cz+Math.sin(angle)*h*radius,(float)radius*.45F,1,.5F,.08F,hot*.9F);
+                 }
+             }
+         }
+-        NTMImmediate.INSTANCE.draw();
++        batch.finish();
+         mc.entityRenderer.disableLightmap();
+         GlStateManager.depthMask(true); GlStateManager.alphaFunc(GL11.GL_GREATER,.1F);
+         GlStateManager.disableBlend(); GlStateManager.color(1,1,1,1);
+         if(fog)GlStateManager.enableFog(); if(light)GlStateManager.enableLighting(); if(cull)GlStateManager.enableCull();
+     }
+ 
++    /** Small bounded batches: no buffer allocation proportional to total emitted count. */
++    private static final class Batch {
++        private NTMBufferBuilder buffer;
++        private int count;
++        void add(double x,double y,double z,float size,float r,float g,float b,float alpha) {
++            if(buffer==null) buffer=NTMImmediate.INSTANCE.beginParticlePositionTexColorLmap(GL11.GL_QUADS,512*4);
++            puff(buffer,x,y,z,size,r,g,b,alpha);
++            if(++count==512) finish();
++        }
++        void finish() {
++            if(buffer!=null) NTMImmediate.INSTANCE.draw();
++            buffer=null;
++            count=0;
++        }
++    }
++
+     private static void puff(NTMBufferBuilder b,double x,double y,double z,float size,float r,float g,float blue,float alpha) {
+         float rx=ActiveRenderInfo.getRotationX()*size, rz=ActiveRenderInfo.getRotationZ()*size;
+         float ryz=ActiveRenderInfo.getRotationYZ()*size, rxy=ActiveRenderInfo.getRotationXY()*size, rxz=ActiveRenderInfo.getRotationXZ()*size;
+diff --git a/src/main/java/com/hbm/util/ExplosionDustMotion.java b/src/main/java/com/hbm/util/ExplosionDustMotion.java
+new file mode 100644
+index 000000000..998afe57d
+--- /dev/null
++++ b/src/main/java/com/hbm/util/ExplosionDustMotion.java
+@@ -0,0 +1,25 @@
++package com.hbm.util;
++
++/** Individual emitted puffs: fixed size, constant radial velocity, bounded vertical turbulence. */
++public final class ExplosionDustMotion {
++    public static final int EMISSIONS_PER_TICK = 48;
++    public static final int MAX_PUFFS = 38400;
++    private ExplosionDustMotion() { }
++    public static double unit(int seed) {
++        seed ^= seed >>> 16;
++        seed *= 0x7feb352d;
++        seed ^= seed >>> 15;
++        seed *= 0x846ca68b;
++        seed ^= seed >>> 16;
++        return (seed >>> 8) / 16777216D;
++    }
++    public static double speed(double sample) {
++        // A slow fraction remains suspended near the source while faster puffs travel outwards.
++        return sample < .25 ? .04 + sample * .8 : .24 + (sample - .25) * 3;
++    }
++    public static float halfSize(double sample) { return (float) (2.5 + sample * 3); }
++    public static double radius(double age, double speed) { return Math.max(0, age) * speed; }
++    public static float opacity(double age, double life) {
++        return (float) (ExplosionVisualMath.clamp(age / 12) * ExplosionVisualMath.clamp((life - age) / 400));
++    }
++}
