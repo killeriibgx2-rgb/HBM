@@ -1,0 +1,134 @@
+diff --git a/src/main/java/com/hbm/particle/ParticlePuffShell.java b/src/main/java/com/hbm/particle/ParticlePuffShell.java
+index 6ffba4630..5427de67e 100644
+--- a/src/main/java/com/hbm/particle/ParticlePuffShell.java
++++ b/src/main/java/com/hbm/particle/ParticlePuffShell.java
+@@ -91,7 +91,13 @@ public class ParticlePuffShell extends Particle {
+             pDirX[i] = (float) (s * Math.cos(th));
+             pDirY[i] = (float) u;
+             pDirZ[i] = (float) (s * Math.sin(th));
+-            pJitter[i] = 0.72F + rand.nextFloat() * 0.56F;
++            // radial fill per type: fireballs are volumes, domes thick shells
++            switch(type) {
++                case FIREBALL: pJitter[i] = 0.22F + rand.nextFloat() * 0.78F; break;
++                case DOME:     pJitter[i] = 0.68F + rand.nextFloat() * 0.40F; break;
++                case DUST:     pJitter[i] = 0.78F + rand.nextFloat() * 0.38F; break;
++                default:       pJitter[i] = 0.72F + rand.nextFloat() * 0.56F; break;
++            }
+             pSize[i] = 0.7F + rand.nextFloat() * 0.6F;
+             pPhase[i] = rand.nextFloat();
+             pFrame[i] = rand.nextInt(25);
+@@ -102,14 +108,14 @@ public class ParticlePuffShell extends Particle {
+         // visual mass, clamped: bigger blasts get proportionally more clumps
+         int base;
+         switch(type) {
+-            case DOME:      base = 260; break;
+-            case FIREBALL:  base = 180; break;
+-            case DUST:      base = 140; break;
+-            case RINGWALL:  base = 130; break;
+-            case MUSHROOM:  base = 220; break;
+-            default:        base = 40;  break;
++            case DOME:      base = 800; break;
++            case FIREBALL:  base = 500; break;
++            case DUST:      base = 350; break;
++            case RINGWALL:  base = 320; break;
++            case MUSHROOM:  base = 550; break;
++            default:        base = 90;  break;
+         }
+-        return MathHelper.clamp((int) (base * (0.6F + power / 120.0F)), base, base * 3);
++        return MathHelper.clamp((int) (base * (0.7F + power / 160.0F)), base, base * 2);
+     }
+ 
+     @Override
+@@ -178,17 +184,17 @@ public class ParticlePuffShell extends Particle {
+             case FLASH: {
+                 float rad = (1.0F - (float) Math.exp(-0.55F * age)) * power * 0.55F * pJitter[i];
+                 x = pDirX[i] * rad; y = pDirY[i] * rad; z = pDirZ[i] * rad;
+-                size = power * 0.30F * pSize[i] * (0.6F + 0.4F * t);
+-                alpha = (1.0F - t) * 0.85F;
++                size = power * 0.36F * pSize[i] * (0.6F + 0.4F * t);
++                alpha = (1.0F - t) * 0.9F;
+                 r = 1.0F; g = 0.92F; b = 0.78F;
+                 break;
+             }
+             case FIREBALL: {
+-                float rad = (1.0F - (float) Math.exp(-0.16F * age)) * power * 0.52F * pJitter[i];
++                float rad = (1.0F - (float) Math.exp(-0.20F * age)) * power * 0.60F * pJitter[i];
+                 x = pDirX[i] * rad;
+                 y = pDirY[i] * rad * 0.85F + age * 0.02F * power * 0.05F;
+                 z = pDirZ[i] * rad;
+-                size = power * 0.16F * pSize[i] * (0.55F + 0.45F * Math.min(1.0F, age * 0.12F));
++                size = power * 0.24F * pSize[i] * (0.55F + 0.45F * Math.min(1.0F, age * 0.12F));
+                 // bright orange early, dark smoke late
+                 float k = Math.min(1.0F, t * 1.6F);
+                 r = 1.0F - 0.62F * k;
+@@ -198,19 +204,19 @@ public class ParticlePuffShell extends Particle {
+                 break;
+             }
+             case DOME: {
+-                float rad = (1.0F - (float) Math.exp(-0.30F * age)) * power * pJitter[i];
++                float rad = (1.0F - (float) Math.exp(-0.42F * age)) * power * 1.15F * pJitter[i];
+                 x = pDirX[i] * rad; y = pDirY[i] * rad; z = pDirZ[i] * rad;
+-                size = power * 0.11F * pSize[i] * (0.5F + 0.5F * Math.min(1.0F, age * 0.2F));
++                size = power * 0.22F * pSize[i] * (0.5F + 0.5F * Math.min(1.0F, age * 0.25F));
+                 r = 1.0F; g = 1.0F; b = 1.0F;
+-                alpha = (t < 0.08F ? t / 0.08F : 1.0F - (t - 0.08F) / 0.92F) * 0.42F;
++                alpha = (t < 0.08F ? t / 0.08F : 1.0F - (t - 0.08F) / 0.92F) * 0.58F;
+                 break;
+             }
+             case DUST: {
+-                float rad = (1.0F - (float) Math.exp(-0.22F * age)) * power * 0.88F * pJitter[i];
++                float rad = (1.0F - (float) Math.exp(-0.28F * age)) * power * 0.95F * pJitter[i];
+                 x = pDirX[i] * rad;
+                 y = pDirY[i] * rad * 0.8F + age * 0.012F * power;
+                 z = pDirZ[i] * rad;
+-                size = power * 0.13F * pSize[i] * (0.5F + 0.5F * Math.min(1.0F, age * 0.1F));
++                size = power * 0.18F * pSize[i] * (0.5F + 0.5F * Math.min(1.0F, age * 0.1F));
+                 r = 0.88F; g = 0.86F; b = 0.82F;
+                 alpha = (t < 0.1F ? t / 0.1F : 1.0F - (t - 0.1F) / 0.9F) * 0.5F;
+                 break;
+@@ -223,7 +229,7 @@ public class ParticlePuffShell extends Particle {
+                 x = MathHelper.cos(th) * rr;
+                 y = pDirY[i] * wallH * 0.6F + wallH * 0.55F;    // a wall, biased upward
+                 z = MathHelper.sin(th) * rr;
+-                size = power * 0.12F * pSize[i];
++                size = power * 0.17F * pSize[i];
+                 r = 0.85F; g = 0.83F; b = 0.80F;
+                 alpha = (t < 0.1F ? t / 0.1F : 1.0F - (t - 0.1F) / 0.9F) * 0.55F;
+                 break;
+@@ -235,10 +241,10 @@ public class ParticlePuffShell extends Particle {
+                 float H = (1.0F - (float) Math.exp(-age / (airBurst ? 90.0F : 170.0F))) * hMax;
+                 if(stem) {
+                     float frac = pPhase[i];
+-                    x = pDirX[i] * power * 0.07F * pJitter[i];
++                    x = pDirX[i] * power * 0.09F * pJitter[i];
+                     y = H * (0.15F + 0.85F * frac);
+-                    z = pDirZ[i] * power * 0.07F * pJitter[i];
+-                    size = power * 0.10F * pSize[i];
++                    z = pDirZ[i] * power * 0.09F * pJitter[i];
++                    size = power * 0.13F * pSize[i];
+                     r = 0.62F - 0.18F * t; g = 0.55F - 0.16F * t; b = 0.50F - 0.14F * t;
+                 } else {
+                     float capR = (1.0F - (float) Math.exp(-age / (airBurst ? 120.0F : 220.0F))) * power * (airBurst ? 0.22F : 0.36F);
+@@ -247,7 +253,7 @@ public class ParticlePuffShell extends Particle {
+                     x = MathHelper.cos(th) * rr;
+                     y = H + pDirY[i] * capR * 0.38F;
+                     z = MathHelper.sin(th) * rr;
+-                    size = power * 0.13F * pSize[i];
++                    size = power * 0.16F * pSize[i];
+                     r = 0.52F - 0.16F * t; g = 0.30F - 0.09F * t; b = 0.24F - 0.07F * t;
+                 }
+                 // long-lived, slow fade over the last third
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionFX.java b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+index 715f705bb..73751b96a 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionFX.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionFX.java
+@@ -118,6 +118,8 @@ public class ExplosionFX {
+         if(dot < 0.5D) return false;    // outside the ~120 degree cone
+ 
+         RayTraceResult hit = Library.rayTraceBlocks(world, new Vec3d(player.posX, eyeY, player.posZ), new Vec3d(x, y, z), false, false, true);
+-        return hit == null;
++        // NB: rayTraceBlocks(returnLastUncollidable=true) returns a MISS result
++        // (not null) when the path is clear — only a real BLOCK hit occludes
++        return hit == null || hit.typeOfHit != RayTraceResult.Type.BLOCK;
+     }
+ }
