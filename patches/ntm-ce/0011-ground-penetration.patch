@@ -1,0 +1,27 @@
+diff --git a/src/main/java/com/hbm/radiation/field/RadMaterials.java b/src/main/java/com/hbm/radiation/field/RadMaterials.java
+index 85f3311a9..15b8f34f1 100644
+--- a/src/main/java/com/hbm/radiation/field/RadMaterials.java
++++ b/src/main/java/com/hbm/radiation/field/RadMaterials.java
+@@ -224,10 +224,20 @@ public final class RadMaterials {
+             return new RadShield(1.0, 1.2, 1.0, 0.85, 0.5);
+         }
+         if (m == Material.SAND) {
+-            return new RadShield(0.6, 1.0, 0.6, 0.85, 0.7);
++            // sand & gravel: gamma e-fold ~8 m — surface radiation reaches deep
++            return new RadShield(0.12, 0.50, 0.18, 0.85, 0.7);
+         }
+         if (m == Material.GROUND || m == Material.GRASS || m == Material.SNOW) {
+-            return new RadShield(0.6, 1.0, 0.6, 0.85, 0.8);
++            // dirt: the surface bakes bunkers — gamma e-fold ~10 m
++            return new RadShield(0.10, 0.45, 0.15, 0.85, 0.8);
++        }
++        if (m == Material.CLAY) {
++            return new RadShield(0.12, 0.50, 0.15, 0.85, 0.6);
++        }
++        if (m == Material.ROCK) {
++            // stone family (stone, cobble, netherrack, ...): slightly denser
++            // than dirt, still transparent enough to bite deep
++            return new RadShield(0.18, 0.55, 0.25, 0.80, 0.6);
+         }
+         return new RadShield(1.2, 1.2, 1.0, 0.85, 0.6);
+     }
