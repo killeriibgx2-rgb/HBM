@@ -255,7 +255,7 @@ diff --git a/src/main/java/com/hbm/inventory/OreDictManager.java b/src/main/java
 +                    HazardData generated = new HazardData().setMutex(0b1);
 +                    for (HazardEntry entry : base.entries) {
 +                        if (entry.type == HazardRegistry.RADIATION) {
-+                            generated.addEntry(entry.clone(generatedHazardMultiplier(shape)));
++                            generated.addEntry(entry.clone(DictFrame.generatedHazardMultiplier(shape)));
 +                        }
 +                    }
 +                    if (!generated.entries.isEmpty()) HazardSystem.register(key, generated);

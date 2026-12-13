@@ -144,6 +144,6 @@ check('for(String ore : U.all(MaterialShapes.ORE)) HazardSystem.blacklist(ore);'
 check('if(!isCrate && !isBox) return;' not in read('hazard/transformer/HazardTransformerRadiationContainer.java'))
 ore = read('inventory/OreDictManager.java')
 check('if (HazardSystem.oreMap.containsKey(key)) continue;' in ore)
-check('entry.clone(generatedHazardMultiplier(shape))' in ore)
+check('entry.clone(DictFrame.generatedHazardMultiplier(shape))' in ore)
 check('shape == FRAGMENT' in ore and 'shape == DUST' in ore)
 print(f'PASS: {checks} radiation AST/formula/structural assertions (not JVM/game tests)')
