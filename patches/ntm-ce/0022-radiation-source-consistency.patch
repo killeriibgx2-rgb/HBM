@@ -1,0 +1,462 @@
+diff --git a/src/main/java/com/hbm/handler/EntityEffectHandler.java b/src/main/java/com/hbm/handler/EntityEffectHandler.java
+--- a/src/main/java/com/hbm/handler/EntityEffectHandler.java
++++ b/src/main/java/com/hbm/handler/EntityEffectHandler.java
+@@ -163,7 +163,8 @@
+ 			int iz = MathHelper.floor(entity.posZ);
+ 
+             BlockPos pos = new BlockPos(ix, iy, iz);
+-            double offset = ChunkRadiationManager.proxy.getRadiation(world, pos);
++            // Players are dosed once, spectrally, by FieldManager. Keep legacy mob dosing.
++            double offset = entity instanceof EntityPlayer ? 0D : ChunkRadiationManager.proxy.getRadiation(world, pos);
+ 
+ 			Object v = CompatibilityConfig.dimensionRad.get(world.provider.getDimension());
+             float background = (v instanceof Number) ? ((Number) v).floatValue() : 0f;
+diff --git a/src/main/java/com/hbm/handler/radiation/FieldManager.java b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+--- a/src/main/java/com/hbm/handler/radiation/FieldManager.java
++++ b/src/main/java/com/hbm/handler/radiation/FieldManager.java
+@@ -149,6 +149,7 @@
+         st.tick++;
+ 
+         if (st.tick % SCAN_TICKS == 0) {
++            ContaminationField.get(world).advanceDecay(world.getTotalWorldTime());
+             final int phase = (st.tick / SCAN_TICKS) & 1;
+             final int accumPhase = (st.tick / SCAN_TICKS) & 3;
+             // one scan job per world at a time: a slow pass is skipped, never
+@@ -197,9 +198,15 @@
+             // native dosing path: writes radEnv (item activation), applies armor
+             ContaminationUtil.contaminate(p, ContaminationUtil.HazardType.RADIATION,
+                     ContaminationUtil.ContaminationType.CREATIVE, spec.weighted() * STEP_DT);
+-            if (st.tick % 20 == 0 && spec.total() > ACT_ITEM_THRESHOLD) {
+-                ContaminationUtil.neutronActivateInventory(p, spec.total() * ACT_ITEM_GAIN,
+-                        (float) ContaminationField.actDecay(1.0));
++            double neutrons = spec.fast + spec.slow;
++            if (st.tick % 20 == 0) {
++                if (!p.isCreative() && !p.isSpectator()
++                        && ContaminationUtil.neutronActivateInventory(p,
++                        neutrons > ACT_ITEM_THRESHOLD ? neutrons * ACT_ITEM_GAIN : 0D,
++                        (float) ContaminationField.actDecay(1.0))) {
++                    HazardSystem.schedulePlayerUpdate(p);
++                    if (p.inventoryContainer != null) p.inventoryContainer.detectAndSendChanges();
++                }
+             }
+         }
+         slowLog(st, world, "dose pass", (System.nanoTime() - t0) / 1_000_000L, 100L);
+@@ -220,7 +227,7 @@
+      *  radioactivity plus accumulated activation/fallout activity. */
+     public static Spectrum blockEmissionAt(World world, BlockPos pos) {
+         Block block = world.getBlockState(pos).getBlock();
+-        double hazardRate = sourceStrength(HazardSystem.getRawRadsFromBlock(block)) / (4.0 * Math.PI);
++        double hazardRate = sourceStrength(HazardSystem.getRawRadsFromBlock(world.getBlockState(pos))) / (4.0 * Math.PI);
+         double[] mix = mixForName(block.getRegistryName() != null ? block.getRegistryName().getPath() : "");
+         double actRate = 0.0;
+         if (world instanceof WorldServer) {
+@@ -357,6 +364,9 @@
+         List<RadSource> blocks = new ArrayList<>();
+         List<RadSource> dynamic = new ArrayList<>();
+         java.util.HashSet<Long> seenBlocks = new java.util.HashSet<>();
++        java.util.Set<EntityItem> seenItems = new java.util.HashSet<>();
++        java.util.Set<BlockPos> seenContainers = new java.util.HashSet<>();
++        java.util.Set<BlockPos> seenContamination = new java.util.HashSet<>();
+         double limitSq = (double) CONTAINER_RADIUS * CONTAINER_RADIUS;
+ 
+         // entity / tile entity lists are only safe to enumerate on the main
+@@ -381,7 +391,7 @@
+             BlockPos center = player.getPosition();
+ 
+             // placed radioactive blocks: x-parity rotation covers everything in 2 passes
+-            Map<Block, Double> blockCache = new HashMap<>();
++            Map<net.minecraft.block.state.IBlockState, Double> blockCache = new HashMap<>();
+             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+             for (int x = center.getX() - SCAN_RADIUS + phase; x <= center.getX() + SCAN_RADIUS; x += 2) {
+                 for (int y = center.getY() - SCAN_RADIUS; y <= center.getY() + SCAN_RADIUS; y++) {
+@@ -390,11 +400,12 @@
+                         if (!world.isBlockLoaded(pos)) {
+                             continue;
+                         }
+-                        Block block = world.getBlockState(pos).getBlock();
+-                        Double cached = blockCache.get(block);
++                        net.minecraft.block.state.IBlockState state = world.getBlockState(pos);
++                        Block block = state.getBlock();
++                        Double cached = blockCache.get(state);
+                         if (cached == null) {
+-                            cached = sourceStrength(HazardSystem.getRawRadsFromBlock(block));
+-                            blockCache.put(block, cached);
++                            cached = sourceStrength(HazardSystem.getRawRadsFromBlock(state));
++                            blockCache.put(state, cached);
+                         }
+                         if (cached > 0.0 && seenBlocks.add(packPos(x, y, z))) {
+                             blocks.add(new RadSource(x + 0.5, y + 0.5, z + 0.5, cached, Isotope.CONSTANT, -1,
+@@ -410,7 +421,9 @@
+                 if (dx * dx + dy * dy + dz * dz > limitSq) {
+                     continue;
+                 }
+-                addStackSource(dynamic, item.getItem(), item.posX, item.posY, item.posZ);
++                if (seenItems.add(item)) {
++                    addStackSource(dynamic, item.getItem(), item.posX, item.posY, item.posZ);
++                }
+             }
+ 
+             for (TileEntity te : tes) {
+@@ -419,6 +432,7 @@
+                 if (dx * dx + dy * dy + dz * dz > limitSq) {
+                     continue;
+                 }
++                if (!seenContainers.add(p)) continue;
+                 double s0 = containerStrength(te);
+                 if (s0 > 0.0) {
+                     dynamic.add(new RadSource(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5,
+@@ -442,13 +456,15 @@
+             }
+ 
+             ContaminationField.get(world).collectSources(center.getX(), center.getY(), center.getZ(),
+-                    limitSq, dynamic, world.getTotalWorldTime() / 20.0);
++                    limitSq, dynamic, world.getTotalWorldTime() / 20.0, seenContamination);
+         }
+         return new ScanResult(blocks, dynamic);
+     }
+ 
+     private static double stackStrength(ItemStack stack) {
+-        return sourceStrength(HazardSystem.getTotalRadsFromStack(stack))
++        if (stack == null || stack.isEmpty()) return 0D;
++        return sourceStrength(HazardSystem.getRawRadsFromStack(stack) * stack.getCount()
++                + ContaminationUtil.getNeutronRads(stack))
+                 + ContaminationField.emissionFromStack(stack);
+     }
+ 
+@@ -505,6 +521,8 @@
+         double now = world.getTotalWorldTime() / 20.0;
+         RadiationField.ShieldSampler shields = worldShield(world);
+         int ox = phase & 1, oz = (phase >> 1) & 1;
++        java.util.Set<BlockPos> exposed = new java.util.HashSet<>();
++        java.util.Set<BlockPos> activated = new java.util.HashSet<>();
+ 
+         for (EntityPlayer player : world.playerEntities) {
+             BlockPos center = player.getPosition();
+@@ -519,8 +537,10 @@
+                         if (roughRate(sources, px, py, pz) > ContaminationField.THRESHOLD) {
+                             double rate = RadiationField.doseRateAt(px, py, pz, sources, shields, now);
+                             BlockPos surface = new BlockPos(x, top, z);
+-                            field.expose(surface, rate, ACCUM_DT);
+-                            maybeSwapToWaste(world, surface, field);
++                            if (exposed.add(surface)) {
++                                field.expose(surface, rate, ACCUM_DT);
++                                maybeSwapToWaste(world, surface, field);
++                            }
+                         }
+                     }
+                     // volume activation: every block in the column
+@@ -533,17 +553,17 @@
+                         if (sh == null || sh.accumulate <= 0) {
+                             continue; // air and doors never activate
+                         }
++                        if (!activated.add(pos.toImmutable())) continue;
+                         double rough = roughRate(sources, x + 0.5, y + 0.5, z + 0.5);
+                         if (rough < 0.2) {
+-                            field.decayOnly(pos, ACCUM_DT);
++                            // Global time-based decay already applied.
+                             continue;
+                         }
+-                        double rate = RadiationField.doseRateAt(x + 0.5, y + 0.5, z + 0.5,
++                        Spectrum activationSpectrum = RadiationField.spectrumAt(x + 0.5, y + 0.5, z + 0.5,
+                                 sources, shields, now);
++                        double rate = activationSpectrum.fast + activationSpectrum.slow;
+                         if (rate > 0.1) {
+                             field.activate(pos, rate, ACCUM_DT, sh.accumulate);
+-                        } else {
+-                            field.decayOnly(pos, ACCUM_DT);
+                         }
+                     }
+                 }
+diff --git a/src/main/java/com/hbm/hazard/HazardRegistry.java b/src/main/java/com/hbm/hazard/HazardRegistry.java
+--- a/src/main/java/com/hbm/hazard/HazardRegistry.java
++++ b/src/main/java/com/hbm/hazard/HazardRegistry.java
+@@ -509,6 +509,9 @@
+ 		registerPWRFuel(EnumPWRFuel.BFB_PU241, pu241 * billet);
+ 
+ 		HazardSystem.register(powder_yellowcake, makeData(RADIATION, yc * powder).addEntry(CONTAMINATING, yc * powder));
++		HazardSystem.register(sand_uranium, makeData(RADIATION, u * powder / 8F));
++        HazardSystem.register(glass_uranium, makeData(RADIATION, u * powder / 8F));
++
+ 		HazardSystem.register(block_yellowcake, makeData(RADIATION, yc * block * powder_mult));
+ 		HazardSystem.register(ModItems.fallout, makeData(RADIATION, fo * powder));
+ 		HazardSystem.register(ModBlocks.fallout, makeData(RADIATION, fo * powder * 2));
+diff --git a/src/main/java/com/hbm/hazard/HazardSystem.java b/src/main/java/com/hbm/hazard/HazardSystem.java
+--- a/src/main/java/com/hbm/hazard/HazardSystem.java
++++ b/src/main/java/com/hbm/hazard/HazardSystem.java
+@@ -796,7 +796,14 @@
+     }
+ 
+     public static double getRawRadsFromBlock(Block b) {
+-        return getHazardLevelFromStack(new ItemStack(Item.getItemFromBlock(b)), HazardRegistry.RADIATION);
++        return getRawRadsFromBlock(b.getDefaultState());
++    }
++
++    public static double getRawRadsFromBlock(net.minecraft.block.state.IBlockState state) {
++        Block block = state.getBlock();
++        return getHazardLevelFromStack(new ItemStack(Item.getItemFromBlock(block), 1,
++                block instanceof com.hbm.blocks.generic.BlockMeta
++                        ? block.getMetaFromState(state) : block.damageDropped(state)), HazardRegistry.RADIATION);
+     }
+ 
+     /**
+@@ -944,24 +951,9 @@
+             }
+             HbmLivingProps.setNeutron(player, 0);
+ 
+-            // 1:1 moved from RadiationSystemNT, but now scales with RadiationConfig.hazardRate
+-            if (RadiationConfig.neutronActivation) {
+-                if (totalNeutronRads > 0) {
+-                    ContaminationUtil.contaminate(player, ContaminationUtil.HazardType.NEUTRON, ContaminationUtil.ContaminationType.CREATIVE,
+-                            totalNeutronRads * 0.05F * RadiationConfig.hazardRate);
+-                }
+-                if (!player.isCreative() && !player.isSpectator()) {
+-                    double activationRate =
+-                            ContaminationUtil.getNoNeutronPlayerRads(player) * 0.00004D - (0.00004D * RadiationConfig.neutronActivationThreshold);
+-                    if (activationRate > minRadRate) {
+-                        double totalActivationAmount = activationRate * RadiationConfig.hazardRate;
+-                        if (ContaminationUtil.neutronActivateInventory(player, totalActivationAmount, 1.0F)) {
+-                            schedulePlayerUpdate(this.player);
+-                            sync = true;
+-                        }
+-                    }
+-                }
+-            }
++            // Carrier emission (including neutron-activated stacks) and new
++            // activation are handled by FieldManager. Do not dose/activate a
++            // second time from radBuf, which includes the gamma component.
+ 
+             if (sync && this.player.inventoryContainer != null) {
+                 this.player.inventoryContainer.detectAndSendChanges();
+diff --git a/src/main/java/com/hbm/hazard/transformer/HazardTransformerRadiationContainer.java b/src/main/java/com/hbm/hazard/transformer/HazardTransformerRadiationContainer.java
+--- a/src/main/java/com/hbm/hazard/transformer/HazardTransformerRadiationContainer.java
++++ b/src/main/java/com/hbm/hazard/transformer/HazardTransformerRadiationContainer.java
+@@ -25,7 +25,6 @@
+ 		boolean isBag = stack.getItem() == ModItems.plastic_bag;
+ 
+ 		if(!isCrate && !isBox && !isBag) return;
+-		if(!isCrate && !isBox) return;
+ 		if(!stack.hasTagCompound()) return;
+ 
+         double radiation = 0D;
+diff --git a/src/main/java/com/hbm/inventory/OreDictManager.java b/src/main/java/com/hbm/inventory/OreDictManager.java
+--- a/src/main/java/com/hbm/inventory/OreDictManager.java
++++ b/src/main/java/com/hbm/inventory/OreDictManager.java
+@@ -632,6 +632,22 @@
+         OreDictionary.registerOre(KEY_GLYPHID_MEAT, new ItemStack(glyphid_meat_grilled));
+ 
+         for (NTMMaterial mat : Mats.orderedList) {
++            for (MaterialShapes shape : mat.autogen) {
++                if (shape.q(1) <= 0) continue;
++                for (String name : mat.names) {
++                    HazardData base = HazardSystem.oreMap.get(INGOT.name() + name);
++                    if (base == null) continue;
++                    String key = shape.name() + name;
++                    if (HazardSystem.oreMap.containsKey(key)) continue;
++                    HazardData generated = new HazardData().setMutex(0b1);
++                    for (HazardEntry entry : base.entries) {
++                        if (entry.type == HazardRegistry.RADIATION) {
++                            generated.addEntry(entry.clone(DictFrame.generatedHazardMultiplier(shape)));
++                        }
++                    }
++                    if (!generated.entries.isEmpty()) HazardSystem.register(key, generated);
++                }
++            }
+             if (mat.smeltable == NTMMaterial.SmeltingBehavior.SMELTABLE) {
+                 if (mat.autogen.contains(MaterialShapes.CASTPLATE)) for (String name : mat.names)
+                     OreDictionary.registerOre(MaterialShapes.CASTPLATE.name() + name, new ItemStack(ModItems.plate_cast, 1, mat.id));
+@@ -911,6 +927,17 @@
+             return stacks;
+         }
+ 
++        /** Match the existing CE shape scale rather than introducing a second scale. */
++        public static double generatedHazardMultiplier(MaterialShapes shape) {
++            if (shape == NUGGET || shape == TINY || shape == FRAGMENT) return HazardRegistry.nugget;
++            if (shape == BILLET) return HazardRegistry.billet;
++            if (shape == DUST) return HazardRegistry.powder;
++            if (shape == DUSTTINY) return HazardRegistry.powder_tiny;
++            if (shape == BLOCK) return HazardRegistry.block;
++            if (shape == CRYSTAL) return HazardRegistry.crystal;
++            return (double) shape.q(1) / INGOT.q(1);
++        }
++
+         /**
+          * @deprecated Creates a separate HazardData per call, breaking alias sharing.
+          *             Internal callers should use {@link #buildSharedHazardData()} instead.
+diff --git a/src/main/java/com/hbm/radiation/field/ContaminationField.java b/src/main/java/com/hbm/radiation/field/ContaminationField.java
+--- a/src/main/java/com/hbm/radiation/field/ContaminationField.java
++++ b/src/main/java/com/hbm/radiation/field/ContaminationField.java
+@@ -56,6 +56,29 @@
+ 
+     private final Long2DoubleOpenHashMap exposure = new Long2DoubleOpenHashMap();
+     private final Long2DoubleOpenHashMap activity = new Long2DoubleOpenHashMap();
++    private long lastDecayTick = -1L;
++
++    /** Decay all tracked activation by elapsed world time, including remote chunks.
++     * Old saves start their clock on first access; persistent fallout is untouched. */
++    synchronized public void advanceDecay(long tick) {
++        if (lastDecayTick < 0 || tick < lastDecayTick) {
++            lastDecayTick = tick;
++            markDirty();
++            return;
++        }
++        long elapsed = tick - lastDecayTick;
++        if (elapsed < 40) return;
++        double factor = actDecay(elapsed / 20.0);
++        java.util.Iterator<Long2DoubleOpenHashMap.Entry> it = activity.long2DoubleEntrySet().iterator();
++        while (it.hasNext()) {
++            Long2DoubleOpenHashMap.Entry entry = it.next();
++            double value = entry.getDoubleValue() * factor;
++            if (value < 1.0e-4) it.remove();
++            else entry.setValue(value);
++        }
++        lastDecayTick = tick;
++        markDirty();
++    }
+ 
+     public ContaminationField(String name) {
+         super(name);
+@@ -68,6 +91,7 @@
+             data = new ContaminationField(KEY);
+             storage.setData(KEY, data);
+         }
++        data.advanceDecay(world.getTotalWorldTime());
+         return data;
+     }
+ 
+@@ -94,7 +118,8 @@
+ 
+     /** Exposure corresponding to entering the given level. */
+     public static double exposureForLevel(int level) {
+-        return level <= 1 ? LEVEL_EXPOSURE_1 : LEVEL_EXPOSURE_1 * (1L << (level - 1));
++        return level <= 0 ? 0D : level == 1 ? LEVEL_EXPOSURE_1 * 0.5D
++                : LEVEL_EXPOSURE_1 * (1L << (Math.min(8, level) - 2));
+     }
+ 
+     /** Fallout emission at 1 m for a level, rad/s (0 for clean blocks). */
+@@ -131,7 +156,7 @@
+             return;
+         }
+         long key = pos.toLong();
+-        double current = activity.get(key) * actDecay(dtSeconds) + rate * ACT_GAIN * materialFactor * dtSeconds;
++        double current = activity.get(key) + rate * ACT_GAIN * materialFactor * dtSeconds;
+         if (current < 1.0e-4) {
+             if (activity.containsKey(key)) {
+                 activity.remove(key);
+@@ -149,22 +174,6 @@
+         markDirty();
+     }
+ 
+-    /** Pure fast activation without gain (used to bake decay into inactive blocks). */
+-    synchronized public void decayOnly(BlockPos pos, double dtSeconds) {
+-        long key = pos.toLong();
+-        double current = activity.get(key);
+-        if (current <= 0) {
+-            return;
+-        }
+-        current *= actDecay(dtSeconds);
+-        if (current < 1.0e-4) {
+-            activity.remove(key);
+-        } else {
+-            activity.put(key, current);
+-        }
+-        markDirty();
+-    }
+-
+     synchronized public void set(BlockPos pos, double value) {
+         exposure.put(pos.toLong(), value);
+         markDirty();
+@@ -186,17 +195,18 @@
+     }
+ 
+     /** Adds field sources for activated/contaminated blocks near a point. */
+-    synchronized public void collectSources(double cx, double cy, double cz, double radiusSq, List<RadSource> out, double now) {
+-        for (Long2DoubleOpenHashMap.Entry e : exposure.long2DoubleEntrySet()) {
+-            addIfNear(e.getLongKey(), emissionRate(levelFor(e.getDoubleValue())), cx, cy, cz, radiusSq, out);
+-        }
+-        for (Long2DoubleOpenHashMap.Entry e : activity.long2DoubleEntrySet()) {
+-            addIfNear(e.getLongKey(), ACT_EMISSION * e.getDoubleValue(), cx, cy, cz, radiusSq, out);
++    synchronized public void collectSources(double cx, double cy, double cz, double radiusSq, List<RadSource> out, double now, java.util.Set<BlockPos> seen) {
++        java.util.Set<Long> positions = new java.util.HashSet<>();
++        for (Long2DoubleOpenHashMap.Entry e : exposure.long2DoubleEntrySet()) positions.add(e.getLongKey());
++        for (Long2DoubleOpenHashMap.Entry e : activity.long2DoubleEntrySet()) positions.add(e.getLongKey());
++        for (long key : positions) {
++            double rate = emissionRate(levelFor(exposure.get(key))) + ACT_EMISSION * activity.get(key);
++            addIfNear(key, rate, cx, cy, cz, radiusSq, out, seen);
+         }
+     }
+ 
+     private static void addIfNear(long key, double rate, double cx, double cy, double cz,
+-                                  double radiusSq, List<RadSource> out) {
++                                  double radiusSq, List<RadSource> out, java.util.Set<BlockPos> seen) {
+         if (rate <= 1.0e-4) {
+             return;
+         }
+@@ -206,7 +216,9 @@
+         if (dx * dx + dy * dy + dz * dz > radiusSq) {
+             return;
+         }
+-        out.add(new RadSource(x, y, z, 4.0 * Math.PI * rate, Isotope.CONSTANT, -1));
++        if (seen.add(pos)) {
++            out.add(new RadSource(x, y, z, 4.0 * Math.PI * rate, Isotope.CONSTANT, -1));
++        }
+     }
+ 
+     /** Emission source term of a contaminated item stack, (rad/s)·m². */
+@@ -226,6 +238,7 @@
+     synchronized public void readFromNBT(NBTTagCompound nbt) {
+         exposure.clear();
+         activity.clear();
++        lastDecayTick = nbt.hasKey("lastDecayTick") ? nbt.getLong("lastDecayTick") : -1L;
+         readPairs(nbt.getIntArray("keys"), nbt.getIntArray("values"), exposure);
+         readPairs(nbt.getIntArray("akeys"), nbt.getIntArray("avalues"), activity);
+     }
+@@ -241,6 +254,7 @@
+ 
+     @Override
+     synchronized public NBTTagCompound writeToNBT(NBTTagCompound compound) {
++        compound.setLong("lastDecayTick", lastDecayTick);
+         writePairs(compound, "keys", "values", exposure);
+         writePairs(compound, "akeys", "avalues", activity);
+         return compound;
+diff --git a/src/main/java/com/hbm/util/ContaminationUtil.java b/src/main/java/com/hbm/util/ContaminationUtil.java
+--- a/src/main/java/com/hbm/util/ContaminationUtil.java
++++ b/src/main/java/com/hbm/util/ContaminationUtil.java
+@@ -356,22 +356,23 @@
+ 	public static boolean neutronActivateInventory(EntityPlayer player, double rad, float decay) {
+ 		boolean changed = false;
+ 		for (int slotI = 0; slotI < player.inventory.mainInventory.size(); slotI++) {
+-			if (slotI != player.inventory.currentItem) {
+-				if (neutronActivateItem(player.inventory.getStackInSlot(slotI), rad, decay)) {
+-					changed = true;
+-				}
+-			}
++            if (neutronActivateItem(player.inventory.getStackInSlot(slotI), rad, decay)) {
++                changed = true;
++            }
+ 		}
+ 		for(ItemStack slotA : player.inventory.armorInventory){
+ 			if (neutronActivateItem(slotA, rad, decay)) {
+ 				changed = true;
+ 			}
+ 		}
++        for (ItemStack offhand : player.inventory.offHandInventory) {
++            if (neutronActivateItem(offhand, rad, decay)) changed = true;
++        }
+ 		return changed;
+ 	}
+ 
+ 	public static boolean neutronActivateItem(ItemStack stack, double rad, float decay) {
+-		if (stack == null || stack.isEmpty() || stack.getCount() != 1 || isRadItem(stack)) return false;
++		if (stack == null || stack.isEmpty() || isRadItem(stack)) return false;
+ 		NBTTagCompound tag = stack.getTagCompound();
+ 		boolean removedLegacy = tag != null && tag.hasKey(NTM_NEUTRON_NBT_KEY, Constants.NBT.TAG_FLOAT);
+ 		if (removedLegacy) {
+@@ -386,7 +387,7 @@
+ 			prevActivation = tag.getDouble(NTM_NEUTRON_NBT_KEY);
+ 		}
+ 
+-		double newActivation = prevActivation * decay + (rad / stack.getCount());
++		double newActivation = prevActivation * decay + rad;
+ 
+ 		if (newActivation < 0.0001F) {
+ 			if (prevActivation > 0) {

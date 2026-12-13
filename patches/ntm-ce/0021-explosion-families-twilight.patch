@@ -1,0 +1,355 @@
+diff --git a/src/main/java/com/hbm/blocks/bomb/NukeN2.java b/src/main/java/com/hbm/blocks/bomb/NukeN2.java
+index 0922d0155..df11114f2 100644
+--- a/src/main/java/com/hbm/blocks/bomb/NukeN2.java
++++ b/src/main/java/com/hbm/blocks/bomb/NukeN2.java
+@@ -104,7 +104,7 @@ public class NukeN2 extends BlockContainer implements IBomb {
+ 				mk5.detonator = n2.placerID;
+ 	    	world.spawnEntity(mk5);
+ 			if(BombConfig.enableNukeClouds) {
+-				EntityNukeTorex.statFacStandard(world, x + 0.5, y + 0.5, z + 0.5, r);
++				EntityNukeTorex.statFacNonNuclear(world, x + 0.5, y + 0.5, z + 0.5, r);
+ 			}
+     	}
+     	
+diff --git a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+index 98f3ece1e..2cd56be0a 100644
+--- a/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
++++ b/src/main/java/com/hbm/entity/effect/EntityNukeTorex.java
+@@ -34,6 +34,7 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 	public static final int secondCondenseHeight = 170;
+ 	public static final int blastWaveHeadstart = 5;
+ 	public static final int maxCloudlets = 20_000;
++    private boolean physicsAtmosphereEnabled = true;
+     private boolean physicsBurstClassified;
+     private boolean physicsAirBurst;
+ 
+@@ -116,8 +117,8 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 
+ 	@Override
+ 	public void onUpdate() {
+-        if (!world.isRemote && ticksExisted == 1)
+-            com.hbm.handler.ExplosionAtmosphere.announce(world, posX, posY, posZ, maxAge, 45F * (float) getScale());
++        if (!world.isRemote && ticksExisted == 1 && physicsAtmosphereEnabled)
++            com.hbm.handler.ExplosionAtmosphere.announce(world, posX, posY, posZ, maxAge, 45F * (float) getScale(), getType());
+ 
+ 		if(world.isRemote) {
+ 			
+@@ -631,9 +632,18 @@ public class EntityNukeTorex extends Entity implements IConstantRenderer {
+ 	public static void statFacStandard(World world, double x, double y, double z, float scale) { statFac(world, x, y, z, scale, 0); }
+ 	public static void statFacBale(World world, double x, double y, double z, float scale) { statFac(world, x, y, z, scale, 1); }
+ 
+-	public static void statFac(World world, double x, double y, double z, float scale, int type) {
++    public static void statFacNonNuclear(World world, double x, double y, double z, float scale) {
++        statFac(world, x, y, z, scale, 0, false);
++    }
++
++    public static void statFac(World world, double x, double y, double z, float scale, int type) {
++        statFac(world, x, y, z, scale, type, true);
++    }
++
++    private static void statFac(World world, double x, double y, double z, float scale, int type, boolean atmosphere) {
+ 		EntityNukeTorex torex = new EntityNukeTorex(world).setScale(MathHelper.clamp((float) BobMathUtil.squirt(scale * 0.01) * 1.5F, 0.5F, 5F));
+ 		torex.setType(type);
++        torex.physicsAtmosphereEnabled = atmosphere;
+ 		torex.setPosition(x, y, z);
+ 		torex.forceSpawn = true;
+ 		world.spawnEntity(torex);
+diff --git a/src/main/java/com/hbm/entity/logic/EntityDeathBlast.java b/src/main/java/com/hbm/entity/logic/EntityDeathBlast.java
+index 8525394ab..d2bd3e912 100644
+--- a/src/main/java/com/hbm/entity/logic/EntityDeathBlast.java
++++ b/src/main/java/com/hbm/entity/logic/EntityDeathBlast.java
+@@ -53,6 +53,7 @@ public class EntityDeathBlast extends Entity implements IConstantRenderer {
+ 				}
+ 			}
+ 
++			com.hbm.handler.ExplosionAtmosphere.announceMuke(world, posX, posY + 0.5, posZ, null);
+ 			PacketThreading.createAllAroundThreadedPacket(new AuxParticlePacketNT(HbmEffectNT.Muke, null, posX, posY + 0.5, posZ), new TargetPoint(world.provider.getDimension(), posX, posY, posZ, 250));
+ 			world.playSound(null, posX, posY, posZ, HBMSoundHandler.mukeExplosion, SoundCategory.HOSTILE, 25.0F, 0.9F);
+ 		}
+diff --git a/src/main/java/com/hbm/entity/mob/EntityCreeperNuclear.java b/src/main/java/com/hbm/entity/mob/EntityCreeperNuclear.java
+index 974fef396..f1c24a1b9 100644
+--- a/src/main/java/com/hbm/entity/mob/EntityCreeperNuclear.java
++++ b/src/main/java/com/hbm/entity/mob/EntityCreeperNuclear.java
+@@ -117,6 +117,7 @@ public class EntityCreeperNuclear extends EntityCreeper {
+ 
+ 			if (this.getPowered()) {
+                 MainRegistry.logger.info("[NUCLEAR CREEPER] Powered nuclear creeper detonating at {} / {} / {} in dimension {}", posX, posY, posZ, dimension);
++                com.hbm.handler.ExplosionAtmosphere.announceMuke(world, posX, posY + 0.5, posZ, null);
+                 PacketThreading.createAllAroundThreadedPacket(new AuxParticlePacketNT(HbmEffectNT.Muke, new NBTTagCompound(), posX, posY + 0.5, posZ), new NetworkRegistry.TargetPoint(dimension, posX, posY, posZ, 250));
+                 world.playSound(null, posX, posY + 0.5, posZ, HBMSoundHandler.mukeExplosion, SoundCategory.HOSTILE, 15.0F, 1.0F);
+ 
+diff --git a/src/main/java/com/hbm/entity/mob/glyphid/EntityGlyphidNuclear.java b/src/main/java/com/hbm/entity/mob/glyphid/EntityGlyphidNuclear.java
+index 6e3c010ac..83d9f5ff1 100644
+--- a/src/main/java/com/hbm/entity/mob/glyphid/EntityGlyphidNuclear.java
++++ b/src/main/java/com/hbm/entity/mob/glyphid/EntityGlyphidNuclear.java
+@@ -168,6 +168,7 @@ public class EntityGlyphidNuclear extends EntityGlyphid {
+                 if(MainRegistry.polaroidID == 11 || rand.nextInt(100) == 0) {
+                     data.setBoolean("balefire", true);
+                 }
++                com.hbm.handler.ExplosionAtmosphere.announceMuke(world, posX, posY + 0.5, posZ, data);
+                 PacketThreading.createAllAroundThreadedPacket(new AuxParticlePacketNT(HbmEffectNT.Muke, data, posX, posY + 0.5, posZ), new NetworkRegistry.TargetPoint(dimension, posX, posY, posZ, 250));
+             }
+ 
+diff --git a/src/main/java/com/hbm/explosion/ExplosionNukeSmall.java b/src/main/java/com/hbm/explosion/ExplosionNukeSmall.java
+index 9f9cda7a8..83668d6ab 100644
+--- a/src/main/java/com/hbm/explosion/ExplosionNukeSmall.java
++++ b/src/main/java/com/hbm/explosion/ExplosionNukeSmall.java
+@@ -29,6 +29,8 @@ public class ExplosionNukeSmall {
+             if (params.particle == HbmEffectNT.Muke && (MainRegistry.polaroidID == 11 || world.rand.nextInt(100) == 0)) {
+                 data.setBoolean("balefire", true);
+             }
++            if (params.particle == HbmEffectNT.Muke)
++                com.hbm.handler.ExplosionAtmosphere.announceMuke(world, posX, posY + 0.5, posZ, data);
+             PacketThreading.createAllAroundThreadedPacket(
+                     new AuxParticlePacketNT(params.particle, data, posX, posY + 0.5, posZ),
+                     new TargetPoint(world.provider.getDimension(), posX, posY, posZ, 250)
+diff --git a/src/main/java/com/hbm/handler/ExplosionAtmosphere.java b/src/main/java/com/hbm/handler/ExplosionAtmosphere.java
+index f74f6c0e5..94d821184 100644
+--- a/src/main/java/com/hbm/handler/ExplosionAtmosphere.java
++++ b/src/main/java/com/hbm/handler/ExplosionAtmosphere.java
+@@ -21,6 +21,10 @@ public final class ExplosionAtmosphere {
+     }
+ 
+     public static void announce(World world, double x, double y, double z, int coreTicks, float power) {
++        announce(world, x, y, z, coreTicks, power, 0);
++    }
++
++    public static void announce(World world, double x, double y, double z, int coreTicks, float power, int type) {
+         if (world.isRemote) return;
+         boolean air = com.hbm.util.ExplosionVisualMath.isAirBurst(y,
+                 world.getHeight((int) Math.floor(x), (int) Math.floor(z)));
+@@ -31,6 +35,7 @@ public final class ExplosionAtmosphere {
+         event.setDouble("layer", air ? y : y + 80);
+         event.setInteger("core", air ? 800 : coreTicks);
+         event.setFloat("power", power);
++        event.setInteger("type", type == 1 ? 1 : 0);
+         List<NBTTagCompound> events = ACTIVE.computeIfAbsent(world, w -> new ArrayList<>());
+         // Many simultaneous warheads share a bounded atmospheric event list.
+         if (events.size() >= 32) events.remove(0);
+@@ -38,6 +43,10 @@ public final class ExplosionAtmosphere {
+         send(world, event);
+     }
+ 
++    public static void announceMuke(World world, double x, double y, double z, NBTTagCompound data) {
++        announce(world, x, y, z, 325, 50F, data != null && data.getBoolean("balefire") ? 1 : 0);
++    }
++
+     private static void send(World world, NBTTagCompound event) {
+         PacketDispatcher.wrapper.sendToDimension(new AuxParticlePacketNT(HbmEffectNT.ExplosionVeil,
+                 event, event.getDouble("x"), event.getDouble("y"), event.getDouble("z")), world.provider.getDimension());
+diff --git a/src/main/java/com/hbm/items/weapon/grenade/ItemGrenadeFilling.java b/src/main/java/com/hbm/items/weapon/grenade/ItemGrenadeFilling.java
+index d6fe12ccd..9e2d14815 100644
+--- a/src/main/java/com/hbm/items/weapon/grenade/ItemGrenadeFilling.java
++++ b/src/main/java/com/hbm/items/weapon/grenade/ItemGrenadeFilling.java
+@@ -264,6 +264,7 @@ public class ItemGrenadeFilling extends ItemEnumMulti<ItemGrenadeFilling.EnumGre
+                 HBMSoundHandler.mukeExplosion, SoundCategory.HOSTILE, 15.0F, 1.0F);
+         NBTTagCompound data = new NBTTagCompound();
+         data.setBoolean("balefire", MainRegistry.polaroidID == 11 || grenade.world.rand.nextInt(100) == 0);
++        com.hbm.handler.ExplosionAtmosphere.announceMuke(grenade.world, grenade.posX, grenade.posY + 0.5, grenade.posZ, data);
+         PacketThreading.createAllAroundThreadedPacket(
+                 new AuxParticlePacketNT(HbmEffectNT.Muke, data, grenade.posX, grenade.posY + 0.5, grenade.posZ),
+                 new TargetPoint(grenade.dimension, grenade.posX, grenade.posY, grenade.posZ, 250));
+diff --git a/src/main/java/com/hbm/items/weapon/sedna/factory/XFactoryCatapult.java b/src/main/java/com/hbm/items/weapon/sedna/factory/XFactoryCatapult.java
+index b3435b0bc..63a90cc3c 100644
+--- a/src/main/java/com/hbm/items/weapon/sedna/factory/XFactoryCatapult.java
++++ b/src/main/java/com/hbm/items/weapon/sedna/factory/XFactoryCatapult.java
+@@ -112,6 +112,7 @@ public class XFactoryCatapult {
+ 		bullet.world.playSound(null, mop.hitVec.x, mop.hitVec.y + 0.5, mop.hitVec.z, HBMSoundHandler.mukeExplosion, SoundCategory.HOSTILE, 15.0F, 1.0F);
+ 		NBTTagCompound data = new NBTTagCompound();
+ 				data.setBoolean("balefire", true);
++		com.hbm.handler.ExplosionAtmosphere.announceMuke(bullet.world, mop.hitVec.x, mop.hitVec.y + 0.5, mop.hitVec.z, data);
+ 		PacketThreading.createAllAroundThreadedPacket(new AuxParticlePacketNT(HbmEffectNT.Muke, data, mop.hitVec.x, mop.hitVec.y + 0.5, mop.hitVec.z), new TargetPoint(bullet.dimension, mop.hitVec.x, mop.hitVec.y, mop.hitVec.z, 250));
+ 	};
+ 
+@@ -129,6 +130,7 @@ public class XFactoryCatapult {
+ 		bullet.world.playSound(null, mop.hitVec.x, mop.hitVec.y + 0.5, mop.hitVec.z, HBMSoundHandler.mukeExplosion, SoundCategory.HOSTILE, 15.0F, 1.0F);
+ 		NBTTagCompound data = new NBTTagCompound();
+ 				data.setBoolean("balefire", MainRegistry.polaroidID == 11 || bullet.world.rand.nextInt(100) == 0);
++		com.hbm.handler.ExplosionAtmosphere.announceMuke(bullet.world, mop.hitVec.x, mop.hitVec.y + 0.5, mop.hitVec.z, data);
+ 		PacketThreading.createAllAroundThreadedPacket(new AuxParticlePacketNT(HbmEffectNT.Muke, data, mop.hitVec.x, mop.hitVec.y + 0.5, mop.hitVec.z), new TargetPoint(bullet.dimension, mop.hitVec.x, mop.hitVec.y, mop.hitVec.z, 250));
+ 	}
+ 
+diff --git a/src/main/java/com/hbm/main/ClientProxy.java b/src/main/java/com/hbm/main/ClientProxy.java
+index 216fdee38..fc1df7ed4 100644
+--- a/src/main/java/com/hbm/main/ClientProxy.java
++++ b/src/main/java/com/hbm/main/ClientProxy.java
+@@ -522,6 +522,16 @@ public class ClientProxy extends ServerProxy {
+         return list;
+     }
+ 
++    @Override
++    public float getExplosionSunBrightness(World world, float ambient) {
++        return world.isRemote ? com.hbm.particle.helper.ExplosionVeil.sun(world, ambient) : ambient;
++    }
++
++    @Override
++    public float getExplosionLight(World world) {
++        return world.isRemote ? com.hbm.particle.helper.ExplosionVeil.light(world) : 0F;
++    }
++
+     @Override
+     public float getImpactDust(World world) {
+         return world.isRemote ? ImpactWorldHandler.getDustForClient(world) : super.getImpactDust(world);
+diff --git a/src/main/java/com/hbm/main/ServerProxy.java b/src/main/java/com/hbm/main/ServerProxy.java
+index d1644f161..c0d10a924 100644
+--- a/src/main/java/com/hbm/main/ServerProxy.java
++++ b/src/main/java/com/hbm/main/ServerProxy.java
+@@ -92,6 +92,9 @@ public class ServerProxy {
+ 		return list;
+ 	}
+ 
++    public float getExplosionSunBrightness(World world, float ambient) { return ambient; }
++    public float getExplosionLight(World world) { return 0F; }
++
+     public float getImpactDust(World world) {
+         return TomSaveData.forWorld(world).dust;
+     }
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionCreator.java b/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
+index 1b16f4c0a..d4bbc7bcd 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionCreator.java
+@@ -43,7 +43,6 @@ public class ExplosionCreator implements IParticleCreator {
+         data.setFloat("debrisHorizontalDeviation", debrisHorizontalDeviation);
+         data.setFloat("debrisVerticalOffset", debrisVerticalOffset);
+         data.setFloat("soundRange", soundRange);
+-        com.hbm.handler.ExplosionAtmosphere.announce(world, x, y, z);
+         IParticleCreator.sendPacket(world, HbmEffectNT.ExplosionLarge, x, y, z, Math.max(300, (int) soundRange), data);
+     }
+ 
+@@ -95,13 +94,13 @@ public class ExplosionCreator implements IParticleCreator {
+                     1000F, 0.9F + rand.nextFloat() * 0.2F,
+                     (float) x, (float) y, (float) z);
+ 
+-            ExplosionFX.queueSound(world, soundEffect);
++            Minecraft.getMinecraft().getSoundHandler().playDelayedSound(soundEffect, (int) (dist / speedOfSound));
+         }
+ 
+-        // WAVE (NTM Physics+): phased detonation — gated flash, fireball,
+-        // white condensation dome with orange core, dust front, ring wall,
+-        // mushroom. Scale follows the old wave parameter.
+-        ExplosionFX.compose(world, x, y + 2, z, waveScale * 2.0F, true);
++        // Ordinary explosive path (C4, Semtex, conventional missiles): no nuclear composer.
++        com.hbm.particle.ParticleMukeWave wave = new com.hbm.particle.ParticleMukeWave(world, x, y + 2, z);
++        wave.setup(waveScale, (int) (25F * waveScale / 45));
++        Minecraft.getMinecraft().effectRenderer.addEffect(wave);
+ 
+         // SMOKE PLUME
+         for (int i = 0; i < cloudCount; i++) {
+diff --git a/src/main/java/com/hbm/particle/helper/ExplosionVeil.java b/src/main/java/com/hbm/particle/helper/ExplosionVeil.java
+index 703563058..204126071 100644
+--- a/src/main/java/com/hbm/particle/helper/ExplosionVeil.java
++++ b/src/main/java/com/hbm/particle/helper/ExplosionVeil.java
+@@ -58,10 +58,35 @@ public final class ExplosionVeil {
+         return result;
+     }
+ 
++    /** Order-independent weighted color for overlapping atmospheric families. */
++    public static net.minecraft.util.math.Vec3d afterglowColor(World world) {
++        Minecraft mc = Minecraft.getMinecraft();
++        if (world == null || mc.player == null) return net.minecraft.util.math.Vec3d.ZERO;
++        double red=0, green=0, blue=0, total=0;
++        for (NBTTagCompound e : events(world)) {
++            double age=world.getTotalWorldTime()-e.getLong("start");
++            double dx=mc.player.posX-e.getDouble("x"), dz=mc.player.posZ-e.getDouble("z");
++            float weight=com.hbm.util.ExplosionVisualMath.orange(age,Math.sqrt(dx*dx+dz*dz),
++                    mc.player.posY,layer(e,age),e.getBoolean("air"));
++            int type=e.getInteger("type");
++            red+=weight*com.hbm.util.ExplosionAfterglow.red(type);
++            green+=weight*com.hbm.util.ExplosionAfterglow.green(type);
++            blue+=weight*com.hbm.util.ExplosionAfterglow.blue(type);
++            total+=weight;
++        }
++        return total <= 0 ? net.minecraft.util.math.Vec3d.ZERO :
++                new net.minecraft.util.math.Vec3d(red/total,green/total,blue/total);
++    }
++
++    public static float sun(World world, float ambient) {
++        return com.hbm.util.ExplosionAfterglow.sun(ambient, orange(world));
++    }
++
+     public static net.minecraft.util.math.Vec3d tint(World world, net.minecraft.util.math.Vec3d color) {
+         float a = orange(world) * (1F - strength(world));
+-        return new net.minecraft.util.math.Vec3d(color.x * (1-a) + a,
+-                color.y * (1-a) + a * .26, color.z * (1-a) + a * .025);
++        net.minecraft.util.math.Vec3d target=afterglowColor(world);
++        return new net.minecraft.util.math.Vec3d(color.x*(1-a)+target.x*a,
++                color.y*(1-a)+target.y*a,color.z*(1-a)+target.z*a);
+     }
+ 
+     /** Broad local illumination while the core/mushroom is alive, independent of dust. */
+diff --git a/src/main/java/com/hbm/particle/helper/IParticleCreator.java b/src/main/java/com/hbm/particle/helper/IParticleCreator.java
+index df41d7d78..22397a040 100644
+--- a/src/main/java/com/hbm/particle/helper/IParticleCreator.java
++++ b/src/main/java/com/hbm/particle/helper/IParticleCreator.java
+@@ -19,7 +19,7 @@ public interface IParticleCreator {
+     void makeParticle(World world, EntityPlayer player, TextureManager texman, Random rand, double x, double y, double z, NBTTagCompound data);
+ 
+     static void sendPacket(World world, HbmEffectNT effect, double x, double y, double z, int range, @Nullable NBTTagCompound data) {
+-        if (effect == HbmEffectNT.Muke) com.hbm.handler.ExplosionAtmosphere.announce(world, x, y, z);
++        if (effect == HbmEffectNT.Muke) com.hbm.handler.ExplosionAtmosphere.announceMuke(world, x, y, z, data);
+         PacketThreading.createAllAroundThreadedPacket(new AuxParticlePacketNT(effect, data, x, y, z), new NetworkRegistry.TargetPoint(world.provider.getDimension(), x, y, z, range));
+     }
+ }
+diff --git a/src/main/java/com/hbm/render/world/RenderExplosionVeil.java b/src/main/java/com/hbm/render/world/RenderExplosionVeil.java
+index a68e82b9a..4348bb507 100644
+--- a/src/main/java/com/hbm/render/world/RenderExplosionVeil.java
++++ b/src/main/java/com/hbm/render/world/RenderExplosionVeil.java
+@@ -17,6 +17,7 @@ public final class RenderExplosionVeil {
+         float cover = ExplosionVeil.sky(world);
+         float orange = ExplosionVeil.orange(world) * (1F - ExplosionVeil.strength(world));
+         if (cover <= 0) return;
++        net.minecraft.util.math.Vec3d tint=ExplosionVeil.afterglowColor(world);
+         boolean fog = GL11.glIsEnabled(GL11.GL_FOG);
+         boolean cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+         boolean depth = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+@@ -41,7 +42,7 @@ public final class RenderExplosionVeil {
+             // No finite sky cube: its faces can intersect the far clip plane at low view distance.
+             // This is drawn during the sky pass, BEFORE terrain, never as a dark screen overlay.
+             NTMBufferBuilder b=NTMImmediate.INSTANCE.beginPositionColorQuads(1);
+-            int color=NTMBufferBuilder.packColor(orange,orange*.26F,orange*.025F,cover);
++            int color=NTMBufferBuilder.packColor((float)tint.x*orange,(float)tint.y*orange,(float)tint.z*orange,cover);
+             b.appendPositionColorQuadUnchecked(-1,-1,0, 1,-1,0, 1,1,0, -1,1,0,color);
+             NTMImmediate.INSTANCE.draw();
+         } finally {
+diff --git a/src/main/java/com/hbm/util/ExplosionAfterglow.java b/src/main/java/com/hbm/util/ExplosionAfterglow.java
+new file mode 100644
+index 000000000..c646f5221
+--- /dev/null
++++ b/src/main/java/com/hbm/util/ExplosionAfterglow.java
+@@ -0,0 +1,13 @@
++package com.hbm.util;
++
++/** Visual family, not a lookup by translated item/block names. Torex type 1 is Balefire. */
++public final class ExplosionAfterglow {
++    private ExplosionAfterglow() { }
++    public static float red(int type) { return type == 1 ? .10F : .22F; }
++    public static float green(int type) { return type == 1 ? .48F : .008F; }
++    public static float blue(int type) { return type == 1 ? .01F : .012F; }
++    public static float sun(float ambient, float glow) {
++        float bounded = Math.max(0F, Math.min(1F, glow));
++        return ambient * (1F - bounded) + .12F * bounded;
++    }
++}
+diff --git a/src/main/java/com/hbm/world/WorldProviderNTM.java b/src/main/java/com/hbm/world/WorldProviderNTM.java
+index e868bdb39..d37c84278 100644
+--- a/src/main/java/com/hbm/world/WorldProviderNTM.java
++++ b/src/main/java/com/hbm/world/WorldProviderNTM.java
+@@ -51,7 +51,7 @@ public class WorldProviderNTM extends WorldProviderSurface {
+     @SideOnly(Side.CLIENT)
+     public float getSunBrightness(float partialTicks) {
+         float dust = MainRegistry.proxy.getImpactDust(world);
+-        return Math.max(super.getSunBrightness(partialTicks) * (1.0F - dust), com.hbm.particle.helper.ExplosionVeil.light(world));
++        return Math.max(MainRegistry.proxy.getExplosionSunBrightness(world, super.getSunBrightness(partialTicks)) * (1.0F - dust), MainRegistry.proxy.getExplosionLight(world));
+     }
+ 
+     @Override
+@@ -65,7 +65,8 @@ public class WorldProviderNTM extends WorldProviderSurface {
+     @Override
+     public float getSunBrightnessFactor(float partialTicks) {
+         float dust = MainRegistry.proxy.getImpactDust(world);
+-        return world.isRemote ? Math.max(super.getSunBrightnessFactor(partialTicks) * (1.0F - dust), com.hbm.particle.helper.ExplosionVeil.light(world)) : super.getSunBrightnessFactor(partialTicks) * (1.0F - dust);
++        return Math.max(MainRegistry.proxy.getExplosionSunBrightness(world, super.getSunBrightnessFactor(partialTicks))
++                * (1F - dust), MainRegistry.proxy.getExplosionLight(world));
+     }
+ 
+     @Override
