@@ -5,7 +5,7 @@ name: Build patched HBM
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, arena/3031085d-hbm]
     paths:
       - 'patches/ntm-ce/**'
       - '.github/workflows/build-hbm.yml'
@@ -16,6 +16,8 @@ env:
 
 jobs:
   build-hbm:
+    # Branch builds require an explicit request marker; ordinary code-only pushes do not build a jar.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build jar]')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout addon repo (patches + docs)
